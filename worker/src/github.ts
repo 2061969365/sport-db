@@ -107,6 +107,14 @@ function invalidateCache(sql: SqlTag | undefined, path: string): void {
   } catch { /* 忽略 */ }
 }
 
+/** 清空所有运动/日报 CSV 缓存（用于 Actions 同步完成后强制读最新数据）。 */
+export function invalidateAllDataCache(sql?: SqlTag): void {
+  if (!sql) return;
+  try {
+    sql`DELETE FROM csv_cache WHERE path LIKE 'data/workouts/%' OR path LIKE 'data/daily/%'`;
+  } catch { /* 忽略 */ }
+}
+
 export function num(v: unknown): number {
   const n = parseFloat(String(v ?? ""));
   return Number.isFinite(n) ? n : 0;
@@ -780,29 +788,52 @@ export async function toolListReview(env: Env): Promise<string> {
     : `库里已有同一条（id=${row.id}），没有重复写入；review 文件已删。`;
 }
 
-/** query_workouts 工具：改数前必须先查到 id。 */
+/** query_workouts 工具：改数前必须先查到 id；支持按类型/日期/距离筛选及按时间/配速/距离排序。 */
 export function toolQueryWorkouts(
   all: Row[],
-  args: { type?: string; date_from?: string; date_to?: string; sort?: string; limit?: number },
+  args: {
+    type?: string; date_from?: string; date_to?: string;
+    min_km?: number; max_km?: number;
+    sort?: string; limit?: number;
+  },
 ): string {
   let lim = Math.trunc(Number(args.limit) || 10);
   if (!Number.isFinite(lim)) lim = 10;
   lim = Math.min(30, Math.max(1, lim));
   const dateErr = checkDates(args);
   if (dateErr) return dateErr;
+  const minM = args.min_km != null && Number.isFinite(Number(args.min_km)) ? Number(args.min_km) * 1000 : null;
+  const maxM = args.max_km != null && Number.isFinite(Number(args.max_km)) ? Number(args.max_km) * 1000 : null;
   const out = [];
   for (const r of all) {
     if (args.type && r.type !== args.type) continue;
     if (args.date_from && (r.date || "") < args.date_from) continue;
     if (args.date_to && (r.date || "") > args.date_to) continue;
+    const dist = num(r.distance_m);
+    if (minM != null && dist < minM) continue;
+    if (maxM != null && dist > maxM) continue;
+    const dur = num(r.duration_s);
+    const pace = num(r.avg_pace_s) || (dist > 0 && dur > 0 ? Math.round(dur / (dist / 1000)) : 0);
     out.push({
       id: r.id, date: r.date, type: r.type, distance_m: r.distance_m,
-      duration_s: r.duration_s, avg_pace_s: r.avg_pace_s, avg_hr: r.avg_hr,
+      duration_s: r.duration_s, avg_pace_s: pace > 0 ? String(pace) : r.avg_pace_s, avg_hr: r.avg_hr,
       max_hr: r.max_hr, steps: r.steps, source: r.source,
     });
   }
-  out.sort((a, b) => (a.date ?? "") < (b.date ?? "") ? -1 : 1);
-  const rows = args.sort === "oldest" ? out.slice(0, lim) : out.slice(-lim);
+  let rows: typeof out;
+  if (args.sort === "fastest") {
+    rows = out
+      .filter((r) => num(r.avg_pace_s) > 0 && num(r.distance_m) > 0)
+      .sort((a, b) => num(a.avg_pace_s) - num(b.avg_pace_s))
+      .slice(0, lim);
+  } else if (args.sort === "longest") {
+    rows = out
+      .sort((a, b) => num(b.distance_m) - num(a.distance_m))
+      .slice(0, lim);
+  } else {
+    out.sort((a, b) => (a.date ?? "") < (b.date ?? "") ? -1 : 1);
+    rows = args.sort === "oldest" ? out.slice(0, lim) : out.slice(-lim);
+  }
   return JSON.stringify({ total: out.length, rows });
 }
 
@@ -1064,9 +1095,16 @@ export async function toolListDir(env: Env, dir: string): Promise<string> {
   return `${path} 下 ${list.length} 项：\n${rows.join("\n")}`;
 }
 
-/** refresh_data：触发 GitHub Actions 里的 mi-sync（小米云端同步）。 */
-export async function toolTriggerMiSync(env: Env): Promise<string> {
-  if (!env.GH_PAT) return "失败：未授权（缺 GH_PAT），没法触发同步。";
+export interface MiSyncRunStatus {
+  state: "pending" | "running" | "success" | "failure" | "unknown";
+  htmlUrl?: string;
+  conclusion?: string;
+  id?: number;
+}
+
+/** 触发 GitHub Actions 里的 mi-sync，返回是否触发成功与可读说明。 */
+export async function triggerMiSyncDispatch(env: Env): Promise<{ ok: boolean; message: string }> {
+  if (!env.GH_PAT) return { ok: false, message: "失败：未授权（缺 GH_PAT），没法触发同步。" };
   // 用 repository_dispatch：contents:write 的 PAT 就能触发；
   // workflow_dispatch 需要 actions:write，worker 的 GH_PAT 没有。
   const url = `https://api.github.com/repos/${env.REPO}/dispatches`;
@@ -1081,13 +1119,96 @@ export async function toolTriggerMiSync(env: Env): Promise<string> {
     body: JSON.stringify({ event_type: "mi-sync", client_payload: { days: "3" } }),
   });
   if (r.status === 204) {
-    return "已触发小米云端同步（最近 3 天）。大概 1~2 分钟跑完，之后数据会自动更新；"
-      + "过一会儿问我「同步好了吗」或直接问今天的数据就行。";
+    return {
+      ok: true,
+      message: "已触发小米云端同步（最近 3 天）。我会在后台盯着进度，跑完后自动把结果推给你（大概 1~2 分钟）。",
+    };
   }
   if (r.status === 403 || r.status === 404) {
-    return `失败：GH_PAT 没有触发同步的权限（HTTP ${r.status}），需要 contents:write。`;
+    return { ok: false, message: `失败：GH_PAT 没有触发同步的权限（HTTP ${r.status}），需要 contents:write。` };
   }
-  return `失败：触发同步返回 HTTP ${r.status}。`;
+  return { ok: false, message: `失败：触发同步返回 HTTP ${r.status}。` };
+}
+
+/** refresh_data：兼容导出（触发小米云端同步）。 */
+export async function toolTriggerMiSync(env: Env): Promise<string> {
+  return (await triggerMiSyncDispatch(env)).message;
+}
+
+/** 查询 sinceMs 之后最新一次 mi-sync workflow run 状态。 */
+export async function fetchLatestMiSyncRun(env: Env, sinceMs: number): Promise<MiSyncRunStatus> {
+  try {
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "sportdb-bot",
+    };
+    if (env.GH_PAT) headers.Authorization = `Bearer ${env.GH_PAT}`;
+    const url = `https://api.github.com/repos/${env.REPO}/actions/runs?event=repository_dispatch&per_page=5`;
+    const r = await fetch(url, { headers });
+    if (!r.ok) return { state: "unknown" };
+    const data = (await r.json()) as {
+      workflow_runs?: Array<{
+        id?: number;
+        name?: string;
+        path?: string;
+        status?: string;
+        conclusion?: string | null;
+        created_at?: string;
+        html_url?: string;
+      }>;
+    };
+    const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+    const matched = runs
+      .filter((run) => {
+        const isMi = run.name === "mi-sync" || String(run.path || "").endsWith("mi-sync.yml");
+        if (!isMi) return false;
+        const created = Date.parse(String(run.created_at || ""));
+        return Number.isFinite(created) && created >= sinceMs - 15_000;
+      })
+      .sort((a, b) => Date.parse(String(b.created_at || "")) - Date.parse(String(a.created_at || "")));
+    if (!matched.length) return { state: "pending" };
+    const latest = matched[0];
+    if (latest.status !== "completed") {
+      return { state: "running", htmlUrl: latest.html_url, id: latest.id };
+    }
+    if (latest.conclusion === "success") {
+      return { state: "success", htmlUrl: latest.html_url, conclusion: latest.conclusion, id: latest.id };
+    }
+    return {
+      state: "failure",
+      htmlUrl: latest.html_url,
+      conclusion: latest.conclusion || "unknown",
+      id: latest.id,
+    };
+  } catch {
+    return { state: "unknown" };
+  }
+}
+
+/** 对比同步前 id 列表与同步后全量行，返回新增且日期有效的记录（按日期+开始时间升序）。 */
+export function diffNewWorkouts(beforeIds: string[], after: Row[]): Row[] {
+  const seen = new Set(beforeIds.filter(Boolean));
+  return after
+    .filter((r) => Boolean(r.id) && !seen.has(r.id) && DATE_RE.test(r.date || ""))
+    .sort((a, b) =>
+      String(a.date || "").localeCompare(String(b.date || ""))
+      || num(a.start_utc) - num(b.start_utc));
+}
+
+/** 把同步新增的记录格式化成可直接发给用户的回执文本。 */
+export function formatSyncDiff(added: Row[]): string {
+  if (!added.length) return "✅ 小米云端同步完成，暂无新增运动记录。";
+  const lines = [`✅ 小米云端同步完成，新增 ${added.length} 条记录：`];
+  for (const r of added) {
+    const km = num(r.distance_m) / 1000;
+    const dur = num(r.duration_s);
+    const pace = km > 0 && dur > 0 ? ` ${fmtPace(dur / km)}` : "";
+    const hr = num(r.avg_hr) > 0 ? ` HR${Math.round(num(r.avg_hr))}` : "";
+    const min = dur > 0 ? ` ${Math.round(dur / 60)}分钟` : "";
+    const dist = km > 0 ? ` ${km.toFixed(2)}km` : "";
+    lines.push(`- ${r.date} ${r.type || "workout"}${dist}${min}${pace}${hr}`);
+  }
+  return lines.join("\n");
 }
 
 /** read_repo_file：读仓库里的文本文件（日报、文档、计划、CSV 都行）。 */

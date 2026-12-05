@@ -212,3 +212,134 @@ export function mergeSessions<T extends LoadRow>(rows: T[]): T[] {
     String(a.date ?? "").localeCompare(String(b.date ?? ""))
     || num(a.start_utc) - num(b.start_utc));
 }
+
+const RUN_TYPES = new Set(["outdoor_running", "indoor_running", "outdoor_run_class"]);
+
+function fmtPaceSec(secPerKm: number): string {
+  if (!Number.isFinite(secPerKm) || secPerKm <= 0) return "—";
+  const rounded = Math.round(secPerKm);
+  const m = Math.floor(rounded / 60);
+  const s = rounded % 60;
+  return `${m}'${String(s).padStart(2, "0")}"`;
+}
+
+export interface ZoneSummary {
+  totalMin: number;
+  z1: number;
+  z2: number;
+  z3: number;
+  z4: number;
+  z5: number;
+  /** Z1+Z2 占比（0~100） */
+  easyPct: number;
+  /** Z4+Z5 占比（0~100） */
+  hardPct: number;
+}
+
+/** 汇总多场记录的心率区间分钟数与低/高强度占比。 */
+export function zoneSummary(rows: LoadRow[]): ZoneSummary {
+  let z1 = 0, z2 = 0, z3 = 0, z4 = 0, z5 = 0;
+  for (const r of rows) {
+    const z = zoneMinutes(r);
+    z1 += z.z1;
+    z2 += z.z2;
+    z3 += z.z3;
+    z4 += z.z4;
+    z5 += z.z5;
+  }
+  const totalMin = z1 + z2 + z3 + z4 + z5;
+  return {
+    totalMin: Math.round(totalMin),
+    z1: Math.round(z1),
+    z2: Math.round(z2),
+    z3: Math.round(z3),
+    z4: Math.round(z4),
+    z5: Math.round(z5),
+    easyPct: totalMin > 0 ? Math.round(((z1 + z2) / totalMin) * 100) : 0,
+    hardPct: totalMin > 0 ? Math.round(((z4 + z5) / totalMin) * 100) : 0,
+  };
+}
+
+/**
+ * 基于全历史跑步记录计算真实跑力基线：
+ * 1K/3K/5K/10K 最佳配速、最长单次、实测最高心率，以及推算的 E/T/I 参考训练区间。
+ */
+export function buildAbilityBaseline(rows: LoadRow[]): string {
+  const runs = rows.filter((r) => RUN_TYPES.has(String(r.type ?? "")) && num(r.distance_m) > 0);
+  if (!runs.length) return "";
+
+  const bestInBand = (minM: number, maxM: number) => {
+    let best: { pace: number; km: number; date: string } | null = null;
+    for (const r of runs) {
+      const dist = num(r.distance_m);
+      const dur = num(r.duration_s);
+      if (dist < minM || dist > maxM || dur <= 0) continue;
+      const pace = dur / (dist / 1000);
+      if (pace < 120 || pace > 900) continue;
+      if (!best || pace < best.pace) {
+        best = { pace, km: dist / 1000, date: String(r.date ?? "") };
+      }
+    }
+    return best;
+  };
+
+  const b1k = bestInBand(900, 1200);
+  const b3k = bestInBand(2800, 3300);
+  const b5k = bestInBand(4800, 5300);
+  const b10k = bestInBand(9700, 10500);
+
+  const merged = mergeSessions(runs);
+  let longest: { km: number; date: string } | null = null;
+  let fallback3k: { pace: number; km: number; date: string } | null = null;
+  for (const r of merged) {
+    const dist = num(r.distance_m);
+    const dur = num(r.duration_s);
+    const km = dist / 1000;
+    if (!longest || km > longest.km) {
+      longest = { km, date: String(r.date ?? "") };
+    }
+    if (dist >= 3000 && dur > 0) {
+      const pace = dur / km;
+      if (pace >= 120 && pace <= 900 && (!fallback3k || pace < fallback3k.pace)) {
+        fallback3k = { pace, km, date: String(r.date ?? "") };
+      }
+    }
+  }
+
+  let maxHr = 0;
+  for (const r of rows) {
+    const hr = num(r.max_hr);
+    if (hr >= 120 && hr <= 225 && hr > maxHr) maxHr = Math.round(hr);
+  }
+
+  const parts: string[] = [];
+  if (b1k) parts.push(`1K最佳 ${fmtPaceSec(b1k.pace)}/km(${b1k.date})`);
+  if (b3k) parts.push(`3K最佳 ${fmtPaceSec(b3k.pace)}/km(${b3k.date})`);
+  if (b5k) parts.push(`5K最佳 ${fmtPaceSec(b5k.pace)}/km(${b5k.date})`);
+  if (b10k) parts.push(`10K最佳 ${fmtPaceSec(b10k.pace)}/km(${b10k.date})`);
+  if (longest && longest.km > 0) parts.push(`最长单次 ${longest.km.toFixed(1)}km(${longest.date})`);
+  if (maxHr > 0) parts.push(`实测最高心率 ${maxHr}`);
+
+  const base5kPace = b5k?.pace
+    ?? (b3k ? b3k.pace * 1.04 : undefined)
+    ?? (b10k ? b10k.pace * 0.95 : undefined)
+    ?? fallback3k?.pace;
+
+  const zones: string[] = [];
+  if (base5kPace) {
+    const eLow = fmtPaceSec(base5kPace + 60);
+    const eHigh = fmtPaceSec(base5kPace + 90);
+    const tLow = fmtPaceSec(base5kPace + 15);
+    const tHigh = fmtPaceSec(base5kPace + 25);
+    const iLow = fmtPaceSec(Math.max(150, base5kPace - 10));
+    const iHigh = fmtPaceSec(Math.max(155, base5kPace - 5));
+    zones.push(`E轻松跑 ${eLow}~${eHigh}/km`, `T阈值 ${tLow}~${tHigh}/km`, `I间歇 ${iLow}~${iHigh}/km`);
+  }
+  if (maxHr > 0) {
+    zones.push(`E心率上限≤${Math.round(maxHr * 0.75)}`, `T心率 ${Math.round(maxHr * 0.85)}~${Math.round(maxHr * 0.90)}`);
+  }
+
+  if (!parts.length && !zones.length) return "";
+  const head = parts.length ? `能力基线（按历史记录推算，仅供参考）：${parts.join("；")}` : "能力基线（按历史记录推算，仅供参考）：";
+  return zones.length ? `${head}\n参考训练区间：${zones.join("；")}` : head;
+}

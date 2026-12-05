@@ -181,7 +181,7 @@ export default {
           + "发图记账：运动截图直接发（文件方式最清晰），自动识别入库\n"
           + "改数：跟我说哪条改成多少，我先出预览，你说确认才写\n"
           + "补录：如“昨天跑了5km帮我记上”；删除同理，先预览后执行\n"
-          + "指令：/status 上下文水位 · /new 另起话题 · /model 换模型或网关");
+          + "指令：/status 上下文水位 · /new 另起话题 · /model 换模型或网关 · /usage 用量统计 · /backup 备份对话");
         return new Response("ok");
       }
       // /model：运行时切换模型与网关，全部在对话框里完成（含切换前体检）
@@ -193,6 +193,26 @@ export default {
           for (const piece of splitForTg(out)) await tgSend(env, chatId, piece);
         } catch (e) {
           await tgSend(env, chatId, `换模型失败（${(e as Error).message}）。`);
+        }
+        return new Response("ok");
+      }
+      if (/^\/usage(@\w+)?(\s|$)/.test(text)) {
+        try {
+          const agent = (await getAgentByName(env.SportDbAgent, `tg-${chatId}`)) as unknown as SportDbAgent;
+          const out = await agent.usageReport(7);
+          for (const piece of splitForTg(out)) await tgSend(env, chatId, piece);
+        } catch (e) {
+          await tgSend(env, chatId, `用量查询失败（${(e as Error).message}）。`);
+        }
+        return new Response("ok");
+      }
+      if (/^\/backup(@\w+)?(\s|$)/.test(text)) {
+        try {
+          const agent = (await getAgentByName(env.SportDbAgent, `tg-${chatId}`)) as unknown as SportDbAgent;
+          const out = await agent.maybeExportChat(true);
+          await tgSend(env, chatId, out);
+        } catch (e) {
+          await tgSend(env, chatId, `对话备份失败（${(e as Error).message}）。`);
         }
         return new Response("ok");
       }

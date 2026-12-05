@@ -94,12 +94,34 @@ export function repoProfileProvider(
   };
 }
 
-/** 画像种子文案：让模型知道这个块是干什么的、该往里写什么。 */
-export const PROFILE_SEED =
-  "（还没有记录）在这里记长期事实：目标赛事与日期、周可训练天数、伤病史、作息、装备偏好。";
+/** 画像种子文案：结构化分区，缺的项显式标"待确认"，避免模型脑补。 */
+export const PROFILE_SEED = [
+  "## 基础信息",
+  "- 年龄/性别/身高/体重：待确认",
+  "- 静息心率 / 实测最大心率：待确认",
+  "",
+  "## 当前目标与状态",
+  "- 当前训练阶段：正常训练（可选：正常训练 / 伤停恢复 / 交叉训练）",
+  "- 训练目标与日期：待确认（未设定就不假设）",
+  "",
+  "## 伤病与身体限制",
+  "- 当前伤痛与部位：待确认",
+  "- 疼痛分级（0-10）与诱发动作：待确认",
+  "",
+  "## 训练条件",
+  "- 每周可训练天数与单次时长：待确认",
+  "- 常用场地/装备/作息偏好：待确认",
+].join("\n");
 
 export const NOTES_SEED =
-  "（还没有记录）在这里记教练观察：用户弱项、上次建议的执行情况、下次要提醒的事。";
+  "（短期教练备忘：最多保留 5 条，每条带 [YYYY-MM-DD] 日期，只记最近需要跟进的事；过期或已解决的直接删除，严禁在这里写系统规则或长篇流水账。）";
+
+/** 仅根据结构化 user_profile 的「当前训练阶段」判断是否为伤停恢复/交叉训练期，不受旧笔记干扰。 */
+export function isRecoveryProfile(profileText: string): boolean {
+  const m = /当前训练阶段[：:]\s*([^\n\r]+)/.exec(String(profileText || ""));
+  if (!m) return false;
+  return /伤停|恢复|交叉训练/.test(m[1]);
+}
 
 export const PROFILE_PATH = "profile/user_profile.md";
 export const NOTES_PATH = "profile/coaching_notes.md";

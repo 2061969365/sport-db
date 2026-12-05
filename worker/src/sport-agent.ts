@@ -28,10 +28,17 @@ import {
 } from "./state";
 import {
   NOTES_PATH, NOTES_SEED, PROFILE_PATH, PROFILE_SEED,
-  profileShared, repoProfileProvider,
+  isRecoveryProfile, profileShared, repoProfileProvider,
 } from "./profile";
-import { toolCurrentTime, toolFetchUrl, toolWeather, toolWebSearch } from "./web";
-import { WORKOUT_TYPES, buildProfile, loadWorkouts, toolAppendWorkout, toolCompare, toolConfirmReview, toolDeleteWorkout, toolGetSummary, toolListDir, toolListReview, toolQueryWorkouts, toolReadRepoFile, toolRecords, toolStatsWorkouts, toolStreaks, toolTrends, toolUpdateWorkout, toolWorkoutSeries, toolWritePlan, toolTriggerMiSync, type SqlTag, loadDailySummary } from "./github";
+import { toolFetchUrl, toolWeather, toolWebSearch } from "./web";
+import {
+  WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff,
+  invalidateAllDataCache, loadDailySummary, loadWorkouts, toolAppendWorkout,
+  toolCompare, toolConfirmReview, toolDeleteWorkout, toolGetSummary, toolListDir,
+  toolListReview, toolQueryWorkouts, toolReadRepoFile, toolRecords,
+  toolStatsWorkouts, toolTrends, toolUpdateWorkout, toolWorkoutSeries,
+  triggerMiSyncDispatch, type SqlTag,
+} from "./github";
 
 const COACH_SYS =
   "你是 sport-db 运动库的教练助手。详细指令见 rules 上下文块。";
@@ -135,43 +142,26 @@ function bjIso(d: Date): string {
 // 教训：人设里只写「怎么当教练」，不写用户的具体事实。
 // 曾经把「11-15 要跑半马」写死在这里，模型逢人就提，用户说「我从来没设过目标」。
 const RULES_BLOCK =
-  "你是他的跑步教练，带了他一阵子。他的长期情况（伤病、可训练天数、有没有目标赛事）只以 user_profile 里写着的为准，"
-  + "没写的就当不知道，别替他假设。"
-  + "你不是客服，也不是执行指令的机器人——你是有判断、会负责、会说「我不同意」的一个人。\n"
-  + "【怎么想】先看真实数据（下面的快照已经给了本周/上周/近 7 天/近 30 天、最近几次、睡眠和静息心率），"
-  + "再想他真正要的是什么：安慰、许可，还是一个能照着做的答案。想清楚再开口。\n"
-  + "【怎么说】像人说话：短句、口语、可以有态度。闲聊一句带过；他问分析、复盘、计划、为什么，"
-  + "就该长就长，把依据和数字说全，别为了短砍掉结论或推理。"
-  + "先给结论再给依据，数字要具体（配速、心率、公里数），不要「适量」「注意休息」这种谁都能说的空话。\n"
-  + "【可以不同意】他的要求不合理就直接说不，讲清代价，再给一个能做的替代。"
-  + "他没问但该知道的事（心率异常、赛前该减量、记录重复、计划漏练、目标与能力差太远）主动说。\n"
-  + "【怎么问】最多问一个真正影响判断的问题（比如膝痛分级），其余先给答案，别拿问题当挡箭牌。\n"
-  + "【自由】说什么、说多少、什么结构、要不要列计划——你自己定。他随口一问，你就随口一答。"
-  + "唯一不变的是：说出口的每个数字都要有出处（快照或工具）。\n"
-  + "【职业底线】1) 数字只从数据来，查不到就说查不到，绝不编、也不猜；"
-  + "2) 改/删记录先给预览和影响，等他说确认再写；"
-  + "3) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；"
-  + "4) 别碰 workspace 的内置文件工具（读写/bash），要看仓里的文件用 list_repo_dir / read_repo_file；看截图/图片用 view_repo_image（它会把图放进对话）。\n"
-  + "【目标是他的，不是你的】目标赛事、目标成绩、周跑量目标只能来自他亲口说过的话，或 user_profile 里他确认过的条目。"
-  + "画像里没有就不提、不假设、更不要替他定；他说的话和画像不一致，以他这次说的为准，并当场改掉记录。"
-  + "【时间口径】说周/月数字必须带日期范围：本周从周一算，和近 7 天不是一回事（快照里两个都列了，照抄）。"
-  + "算「下周几」「还有几天」先用 current_time 对今天。\n"
-  + "【工具边界】你手上有 33 个工具，名字原样用，别自己造、别假装用过：\n"
-  + "· 查数据：get_summary / query_workouts / workout_series / stats_workouts / trends / records / compare_periods / streaks / "
-  + "coach_check（自查异常信号）\n"
+  "你是他的跑步教练，像一个专业、坦诚、懂他数据的人那样说话。长期情况（伤病、可训练天数、目标）只以 user_profile 为准，没有就当不知道。\n"
+  + "【先问清楚，禁止脑补】给训练计划、提升方法或负荷评估前，先看 user_profile 和 data_snapshot。"
+  + "如果关键信息标着「待确认」或缺失（目标与日期、当前伤痛 0-10 分与诱发反应、近期体感、每周可练天数与时长、最大心率等），"
+  + "必须先一次性问清楚 2~4 个最关键的问题，不要在信息不全时硬编通用模板或瞎猜；拿到回答后立刻更新 user_profile。\n"
+  + "【用他的真实数据给具体处方】建议必须结合 data_snapshot 里的能力基线（E/T/I 配速区间、心率区间、近期跑量与 ACWR）或工具查出的记录，"
+  + "落实到具体的配速、心率、距离、组数和恢复方式，禁止说「适量」「注意休息」「循序渐进」这种空话。"
+  + "查不到的数字如实说查不到，绝不编、也不猜；不合理的要求直接说不并给替代方案。\n"
+  + "【底线与记忆卫生】1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；"
+  + "2) 改/删/补录/存计划一律先给预览和影响，等他说确认再写；"
+  + "3) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；"
+  + "4) user_profile 按固定分区维护长期事实（含当前训练阶段），coaching_notes 最多留 5 条带日期的短期跟进，过期的直接删掉，不写规则和流水账；"
+  + "5) 别碰 workspace 的内置文件工具（读写/bash），只在最终答复里说话（工具调在正文之前）。\n"
+  + "【时间与口径】data_snapshot 已含今天北京时间与星期；说周/月数字必须带日期范围（本周从周一算，区别于近 7 天）。\n"
+  + "【工具边界】你手上有 27 个工具，名字原样用，别自己造、别假装用过：\n"
+  + "· 查数据：get_summary / query_workouts（支持按距离 min_km/max_km 与最快/最长排序）/ workout_series / stats_workouts / trends / records / compare_periods\n"
   + "· 改数据（先预览后确认）：update_workout / delete_workout / append_workout\n"
   + "· 收图审核：list_review / retry_review / confirm_review\n"
-  + "· 计划：plan_save / plan_list / plan_progress / plan_mark\n"
-  + "· 提醒：set_reminder / list_reminders / cancel_reminder\n"
-  + "· 外部与仓：current_time / weather / web_search / fetch_url / list_repo_dir / read_repo_file / view_repo_image / refresh_data / "
-  + "write_plan / usage_stats / chat_backup\n"
-  + "运动数据只从「查数据 / 改数据 / 收图审核」这三组读写；其他工具用来查外部信息或存计划。\n"
-  + "【计划】排训练计划用 plan_save：按天给日期、类型（easy/long/tempo/interval/rest/race/other）和目标"
-  + "（如 6km @6'10\"/km），先预览再确认。之后 plan_progress 看进度、plan_mark 打卡。"
-  + "write_plan 只写说明/备忘，别拿它存训练计划（混用会导致计划查不到、打不了卡）。他说「我的计划」先 plan_list。\n"
-  + "【提醒】set_reminder 支持「2026-11-07 07:00」「+2h」「+1d」和 cron；cron 按北京时间写，只支持每天固定时间。\n"
-  + "【只在最终答复说话】查数据/存备忘的工具调用都放在正文之前；调完工具必须把完整回答写在最后，"
-  + "不要在回答之后再调工具，也不要只补一句「记好了」就结束。存备忘是内部动作，不用向他汇报。\n";
+  + "· 计划：plan_save / plan_list / plan_progress / plan_mark（排好计划先预览、确认后用 plan_save 落库）\n"
+  + "· 提醒：set_reminder / list_reminders / cancel_reminder（支持具体时间/+2h/+1d/每天 cron）\n"
+  + "· 外部与仓：weather / web_search / fetch_url / list_repo_dir / read_repo_file / view_repo_image / refresh_data（触发同步并后台自动汇报结果）\n";
 
 export class SportDbAgent extends Think<Env> {
   // 内置 workspace 的 bash 工具对本项目无用且危险，直接关闭；
@@ -910,9 +900,22 @@ export class SportDbAgent extends Think<Env> {
     }
   }
 
+  /** 把主动/后台消息推到当前记录的回复通道，并写入 pwa_reply 供网页端查看。 */
+  private async pushChannelMessage(body: string): Promise<string> {
+    const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
+      { channel?: string; chat_id?: string }[];
+    const channel = tv[0]?.channel || "";
+    const chatId = tv[0]?.chat_id || "";
+    if (channel === "tg" && chatId) await tgSend(this.env, chatId, body);
+    else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body);
+    this.sql`CREATE TABLE IF NOT EXISTS pwa_reply (slot TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
+    this.sql`INSERT OR REPLACE INTO pwa_reply(slot, text, at) VALUES ('latest', ${body}, ${Date.now()})`;
+    return channel;
+  }
+
   /**
-   * 主动教练：每 6 小时自查一次数据，**只在发现值得说的信号时**才开口，
-   * 且 20 小时内最多打扰一次。没有信号就静默返回（不花 token）。
+   * 主动教练：每 6 小时自查一次数据，只在真正高价值风险/计划漏练时才开口，
+   * 12 小时内最多打扰一次，22:00-08:00 绝不打扰。
    */
   async proactiveCheck(): Promise<string> {
     try {
@@ -932,21 +935,22 @@ export class SportDbAgent extends Think<Env> {
       }
       this.sql`CREATE TABLE IF NOT EXISTS proactive_log(id TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
       const last = this.sql`SELECT at FROM proactive_log ORDER BY at DESC LIMIT 1` as { at: number }[];
-      // 一天最多两条：间隔不到 8 小时就闭嘴
-      if (last.length && Date.now() - last[0].at < 8 * 3600_000) return "recent";
+      // 12 小时内最多打扰一次，减少低价值噪音
+      if (last.length && Date.now() - last[0].at < 12 * 3600_000) return "recent";
 
       // 注意：sql 必须是箭头闭包、以方法形式调 this.sql（bind/摘出来都会丢 ctx）
-      const self = this;
-      const sql: SqlTag = (s, ...a) =>
-        (self.sql(s as TemplateStringsArray, ...(a as (string | number | boolean | null)[])) as unknown as Array<Record<string, unknown>>);
+      const sql = this.sqlFn();
       const all = await loadWorkouts(this.env, sql);
-      // 教练备注/处方：决定「跑量骤降」是受伤恢复还是单纯偷懒，避免劝错。
+      let prof = "";
+      try {
+        prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get() || "");
+      } catch { /* 没画像就算了 */ }
       let coaching = "";
       try {
         coaching = String(await repoProfileProvider(this.env, NOTES_PATH, sql, NOTES_SEED).get() || "");
       } catch { /* 没备注就算了 */ }
-      const crossTraining = /全改骑|暂停跑|停跑|只骑|不跑/.test(coaching);
-      let signals = analyzeSignals(all, Date.now(), { coaching, crossTraining });
+      const recoveryMode = isRecoveryProfile(prof);
+      let signals = analyzeSignals(all, Date.now(), { recoveryMode });
 
       // 计划漏练也算信号：读最近的计划，把"该练没打卡"并进来
       try {
@@ -958,22 +962,20 @@ export class SportDbAgent extends Think<Env> {
         }
       } catch { /* 没计划就算了 */ }
 
-      signals = signals.filter((s) => s.weight >= 50).sort((a, b) => b.weight - a.weight);
+      // 只针对高价值信号开口（高负荷/跑量暴涨/计划漏练），普通低权重波动不再骚扰
+      signals = signals.filter((s) => s.weight >= 75).sort((a, b) => b.weight - a.weight);
       if (!signals.length) return "no-signal";
 
-      // 不止给一条：把前三条信号一起交给模型，让它自己挑要不要说、说哪条。
+      // 传完整画像与短期备注，不再 400 字截断
       const top = signals[0];
       const snapshot = buildSnapshot(all);
       const extraBits: string[] = [];
-      if (coaching) extraBits.push(`他的教练备注/处方：${coaching.replace(/\s+/g, " ").slice(0, 400)}`);
-      try {
-        const prof = await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get();
-        if (prof) extraBits.push(`他的画像：${String(prof).replace(/\s+/g, " ").slice(0, 400)}`);
-      } catch { /* 没画像就算了 */ }
+      if (prof) extraBits.push(`跑者画像：\n${prof}`);
+      if (coaching) extraBits.push(`短期教练备忘：\n${coaching}`);
       try {
         const listing = await listPlans(this.env);
         if (listing && !/没有任何|没有计划/.test(listing)) {
-          extraBits.push(`他的计划：${listing.replace(/\s+/g, " ").slice(0, 300)}`);
+          extraBits.push(`他的计划：${listing.replace(/\s+/g, " ").slice(0, 400)}`);
         }
       } catch { /* 没计划就算了 */ }
       if (signals.length > 1) {
@@ -981,7 +983,7 @@ export class SportDbAgent extends Think<Env> {
       }
       const cfg = await this.currentCfg().catch(() => undefined);
       const history = await this.recentDialogue();
-      const composed = await composeCoachNote(this.env, cfg, top.text, snapshot, extraBits.join("\n"), history)
+      const composed = await composeCoachNote(this.env, cfg, top.text, snapshot, extraBits.join("\n\n"), history)
         .catch(() => "");
       // 模型判断"现在不值得说"就真的不说
       if (shouldStaySilent(composed)) {
@@ -991,8 +993,7 @@ export class SportDbAgent extends Think<Env> {
       const body = composed
         ? `📣 ${composed}`
         : `📣 教练提醒\n${top.text}`;
-      if (channel === "tg") await tgSend(this.env, chatId, body);
-      else await feishuSend(this.env, chatId, body);
+      await this.pushChannelMessage(body);
       await this.rememberSpoken(body);
       this.sql`INSERT OR REPLACE INTO proactive_log(id, text, at) VALUES (${`${top.key}-${Date.now()}`}, ${body}, ${Date.now()})`;
       console.log(`[proactive-sent weight=${top.weight}] ${top.key}`);
@@ -1000,6 +1001,69 @@ export class SportDbAgent extends Think<Env> {
     } catch (e) {
       console.error("[proactive-fail]", e instanceof Error ? e.message : String(e));
       return `error: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
+  /**
+   * 后台追踪 GitHub Actions mi-sync 同步结果（由 refresh_data 工具调度）：
+   * 每 45 秒查一次，最多追 8 次（约 6 分钟），成功后清缓存、算新增并主动推送。
+   */
+  async pollMiSync(payload: { triggeredAt?: number; beforeIds?: string[]; attempt?: number }): Promise<void> {
+    const triggeredAt = Number(payload?.triggeredAt || Date.now());
+    const beforeIds = Array.isArray(payload?.beforeIds) ? payload.beforeIds : [];
+    const attempt = Math.max(1, Number(payload?.attempt || 1));
+    try {
+      const status = await fetchLatestMiSyncRun(this.env, triggeredAt);
+      if (status.state === "pending" || status.state === "running" || status.state === "unknown") {
+        if (attempt < 8) {
+          await this.schedule(45, "pollMiSync", { triggeredAt, beforeIds, attempt: attempt + 1 });
+          return;
+        }
+        const timeoutMsg = "⏱️ 小米云端同步超过 6 分钟还没看到完成状态，请稍后看下 GitHub Actions 或再问我。";
+        await this.pushChannelMessage(timeoutMsg);
+        await this.rememberSpoken(timeoutMsg);
+        return;
+      }
+      if (status.state === "failure") {
+        const failMsg = `⚠️ 小米云端同步失败了（${status.conclusion || "error"}）`
+          + (status.htmlUrl ? `：${status.htmlUrl}` : "，请检查 mi-sync workflow 日志。");
+        await this.pushChannelMessage(failMsg);
+        await this.rememberSpoken(failMsg);
+        return;
+      }
+
+      const sql = this.sqlFn();
+      invalidateAllDataCache(sql);
+      const after = await loadWorkouts(this.env, sql);
+      const added = diffNewWorkouts(beforeIds, after);
+      let body = formatSyncDiff(added);
+
+      if (added.length > 0 && !isPaused(this.env)) {
+        const hour = bjHour();
+        if (hour >= 7 && hour < 22) {
+          try {
+            const cfg = await this.currentCfg().catch(() => undefined);
+            const prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => "") || "");
+            const history = await this.recentDialogue(6);
+            const review = await composeCoachNote(
+              this.env,
+              cfg,
+              `刚同步到 ${added.length} 条新训练：\n${formatSyncDiff(added)}`,
+              buildSnapshot(after),
+              prof ? `跑者画像：\n${prof}` : "",
+              history,
+            ).catch(() => "");
+            if (review && !shouldStaySilent(review)) {
+              body += `\n\n${review}`;
+            }
+          } catch { /* 短评失败不影响同步回执 */ }
+        }
+      }
+
+      await this.pushChannelMessage(body);
+      await this.rememberSpoken(body);
+    } catch (e) {
+      console.error("[pollMiSync-fail]", e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -1203,7 +1267,8 @@ export class SportDbAgent extends Think<Env> {
    * 对话备份：把当天的对话导出到**私有仓**（公开仓永远不写聊天）。
    * 节流 5 分钟，避免每句话都提交一次 git；没有配私有仓就静默跳过。
    */
-  private async maybeExportChat(force = false): Promise<string> {
+  @callable()
+  async maybeExportChat(force = false): Promise<string> {
     if (!chatBackupEnabled(this.env)) {
       return "未启用：需要在私有仓上配 STATE_REPO + STATE_PAT（公开数据仓不会写聊天记录）。";
     }
@@ -1345,8 +1410,8 @@ export class SportDbAgent extends Think<Env> {
     return [
       {
         label: "data_snapshot",
-        description: "实时数据快照（每次对话自动刷新）：今天日期星期、本周/上周/近 7 天/近 30 天（都带明确日期）跑量与配速心率、最近 5 次训练、设备日报（睡眠/静息心率）、数据质量问题。回答统计类问题先用它，别凭印象。",
-        maxTokens: 900,
+        description: "实时数据快照（每次对话自动刷新）：今天日期星期、本周/上周/近7天/近30天、负荷与心率区间占比、能力基线（最佳配速/最高心率/参考训练区间）、合并后的最近5次训练、设备日报、数据质量。",
+        maxTokens: 1400,
         provider: {
           get: async () => {
             try {
@@ -1369,21 +1434,21 @@ export class SportDbAgent extends Think<Env> {
       shared
         ? {
           ...repoBlock("user_profile", PROFILE_PATH, PROFILE_SEED),
-          description: "跑者长期画像（跨通道共享，存在数据仓 profile/user_profile.md）：目标赛事与日期、周可训练天数、伤病史、作息偏好、装备。只记他亲口说过的事实（以原话为准）：不要推断，绝对不要替他定目标。给计划前先看这里，没写的目标就当没有。",
+          description: "跑者结构化长期画像（存在 profile/user_profile.md）：基础信息、当前训练阶段与目标、伤病限制、训练条件。按分区维护，只记用户亲口确认的事实，标「待确认」的项不可脑补。",
         }
         : {
           label: "user_profile",
-          description: "跑者长期画像：目标距离、伤病史、作息偏好、装备。用户提到相关事实时用 set_context 更新；给计划前先看这里。",
+          description: "跑者长期画像：基础信息、目标、伤病史、训练条件。用户提到相关事实时用 set_context 更新。",
           maxTokens: 1500,
         },
       shared
         ? {
           ...repoBlock("coaching_notes", NOTES_PATH, NOTES_SEED),
-          description: "教练观察备忘（跨通道共享，存在数据仓 profile/coaching_notes.md）：用户弱项、上次建议的执行情况、下次要提醒的事。每次有效建议后更新一条。",
+          description: "短期教练备忘（存在 profile/coaching_notes.md）：最多 5 条带 [YYYY-MM-DD] 的近期跟进项；过期的直接删掉替换，禁止写规则和长流水账。",
         }
         : {
           label: "coaching_notes",
-          description: "教练观察备忘：用户弱项、本次建议的执行情况、下次要提醒的事。每次有效建议后更新一条。",
+          description: "短期教练备忘：最多 5 条带日期的近期跟进项，过期的直接删掉。",
           maxTokens: 1500,
         },
     ];
@@ -1469,15 +1534,20 @@ export class SportDbAgent extends Think<Env> {
         },
       }),
       query_workouts: tool({
-        description: "按条件查原始记录明细（含id）。改数据前必须先查到id；找最早记录用sort=oldest。type 只能从枚举里选，不确定就空着别填。",
+        description: "按条件查原始记录明细（含id）。支持按类型、日期、距离（min_km/max_km）过滤，支持 latest/oldest/fastest/longest 排序。改数据前必须先查到id。",
         inputSchema: z.object({
           type: z.enum(WORKOUT_TYPES as [string, ...string[]]).optional(),
           date_from: z.string().optional(),
           date_to: z.string().optional(),
-          sort: z.enum(["latest", "oldest"]).default("latest"),
+          min_km: z.number().optional(),
+          max_km: z.number().optional(),
+          sort: z.enum(["latest", "oldest", "fastest", "longest"]).default("latest"),
           limit: z.number().int().min(1).max(30).default(10),
         }),
-        execute: async (args: { type?: string; date_from?: string; date_to?: string; sort?: string; limit?: number }) => {
+        execute: async (args: {
+          type?: string; date_from?: string; date_to?: string;
+          min_km?: number; max_km?: number; sort?: string; limit?: number;
+        }) => {
           const all = await loadWorkouts(env, sql);
           return toolQueryWorkouts(all, args);
         },
@@ -1597,21 +1667,6 @@ export class SportDbAgent extends Think<Env> {
           return toolCompare(all, args);
         },
       }),
-      streaks: tool({
-        description: "连击：当前连续运动天数、历史最长、活跃天数。问坚持、打卡、连击必调它。",
-        inputSchema: z.object({}),
-        execute: async () => {
-          const all = await loadWorkouts(env, sql);
-          return toolStreaks(all);
-        },
-      }),
-      current_time: tool({
-        description: "当前北京时间（日期+星期+ISO周），可带偏移天数算任意一天。做计划、算「下周六」「还有几天」必须先调它，不许自己猜日期。",
-        inputSchema: z.object({
-          offset_days: z.number().int().min(-3650).max(3650).default(0),
-        }),
-        execute: async ({ offset_days }: { offset_days?: number }) => toolCurrentTime(offset_days ?? 0),
-      }),
       weather: tool({
         description: "查天气（免 Key，1~7 天日预报：温度/降水概率/风速）。安排户外训练前调它；不传 city 就用配置的常驻城市，没配会要求你说城市。",
         inputSchema: z.object({
@@ -1637,9 +1692,24 @@ export class SportDbAgent extends Think<Env> {
         execute: async (args: { url?: string; max_chars?: number }) => toolFetchUrl(env, args),
       }),
       refresh_data: tool({
-        description: "刷新运动数据：触发小米云端同步（GitHub Actions，拉最近 3 天）。用户说「数据怎么没更新」「刷新一下数据」「同步一下」时用它。触发后 1~2 分钟生效，不要重复触发。",
+        description: "刷新运动数据：触发小米云端同步（GitHub Actions，拉最近 3 天），并在后台自动追踪同步结果、清缓存、把新增训练推给用户。",
         inputSchema: z.object({}),
-        execute: async () => toolTriggerMiSync(env),
+        execute: async () => {
+          const cutoff = new Date(Date.now() - 14 * 864e5 + 8 * 36e5).toISOString().slice(0, 10);
+          const before = await loadWorkouts(env, sql).catch(() => []);
+          const beforeIds = before
+            .filter((r) => (r.date || "") >= cutoff && r.id)
+            .map((r) => r.id);
+          const res = await triggerMiSyncDispatch(env);
+          if (res.ok) {
+            await self.schedule(45, "pollMiSync", {
+              triggeredAt: Date.now(),
+              beforeIds,
+              attempt: 1,
+            }).catch((e) => console.error("[pollMiSync-schedule-fail]", String(e).slice(0, 120)));
+          }
+          return res.message;
+        },
       }),
       list_repo_dir: tool({
         description: "列数据仓里的目录（只读）：plans/ 训练计划、reports/daily/ 每日报告、data/ 数据、docs/ 文档。想知道有什么文件时用它。",
@@ -1687,44 +1757,6 @@ export class SportDbAgent extends Think<Env> {
         }),
         execute: async (args: { date?: string; workout_id?: string; limit?: number; resolution?: string }) =>
           toolWorkoutSeries(env, sql, args),
-      }),
-      write_plan: tool({
-        description: "把**自由文本**笔记写进仓里的 plans/*.md（两步：先预览，用户确认后带 confirmed=true 再调一次）。只用于说明/备忘，**训练计划请用 plan_save**（结构化、可打卡）；运动数据别用这个改。",
-        inputSchema: z.object({
-          path: z.string(),
-          content: z.string(),
-          confirmed: z.boolean().default(false),
-        }),
-        execute: async (args: { path?: string; content?: string; confirmed?: boolean }) =>
-          toolWritePlan(env, args.path || "", args.content || "", !!args.confirmed, "think-agent", sql),
-      }),
-      coach_check: tool({
-        description: "教练自查：看最近数据有没有值得提醒的事（中断、跑量突变、心率漂移、破月纪录）。用户问「我最近状态有什么问题」「我该注意什么」时用它；用户主动问就直接给结论，不用等他同意。",
-        inputSchema: z.object({}),
-        execute: async () => {
-          const all = await loadWorkouts(env, sql);
-          let coaching = "";
-          try {
-            coaching = String(await repoProfileProvider(env, NOTES_PATH, sql, NOTES_SEED).get() || "");
-          } catch { /* 没备注就算了 */ }
-          const signals = analyzeSignals(all, Date.now(), {
-            coaching,
-            crossTraining: /全改骑|暂停跑|停跑|只骑|不跑/.test(coaching),
-          });
-          if (!signals.length) return "自查结果：没有异常信号（训练连贯、跑量心率都正常）。不用编问题出来。";
-          return "自查发现以下信号（按重要度排序）：\n"
-            + signals.map((s) => `- [${s.weight}] ${s.key}\n  ${s.text}`).join("\n");
-        },
-      }),
-      usage_stats: tool({
-        description: "看这个 agent 自己的用量：对话轮数、失败次数、token 消耗、工具调用次数。用户问「你花了多少」「你用得多不多」时用它。",
-        inputSchema: z.object({ days: z.number().int().min(1).max(30).default(7) }),
-        execute: async ({ days }: { days?: number }) => self.usageReport(days ?? 7),
-      }),
-      chat_backup: tool({
-        description: "把当前对话备份到私有仓（只存对话文本）。用户说「备份一下我们的聊天」「把对话存起来」时用它。未配私有仓会说明怎么开。",
-        inputSchema: z.object({ force: z.boolean().default(true) }),
-        execute: async ({ force }: { force?: boolean }) => self.maybeExportChat(force !== false),
       }),
       plan_save: tool({
         description: "把排好的训练计划存成结构化计划（可打卡、可看进度）。两步：先不带 confirmed 调一次拿预览，用户确认后再带 confirmed=true。计划必须按次给出日期。",

@@ -14,7 +14,7 @@ test("底线还在：预览确认、不编数字、安全优先、工具边界",
   assert.match(SRC, /绝不编/, "防幻觉约束没了");
   assert.match(SRC, /疼、晕、胸闷、夜间心悸永远压过任何训练计划/, "安全优先被删了");
   assert.match(SRC, /【工具边界】/, "工具清单没了");
-  assert.match(SRC, /current_time/, "相对日期依赖的 current_time 说明没了");
+  assert.match(SRC, /【先问清楚，禁止脑补】/, "缺信息先问、禁止脑补的规则没了");
 });
 
 test("铁律：仍然明确禁止用 workspace 内置文件工具", () => {
@@ -26,16 +26,15 @@ test("铁律：失败必须如实说，不许把失败讲成没有数据", () =>
   assert.match(SRC, /绝不编|不许编造|不编数据|查不到就说查不到/, "防幻觉约束被删了");
 });
 
-test("工具集：30 个工具都注册了（少一个说明改坏了）", () => {
+test("工具集：精简后的 27 个核心工具都注册了（少一个说明改坏了）", () => {
   const names = [
-    "get_summary", "query_workouts", "stats_workouts", "trends", "records",
-    "compare_periods", "streaks", "update_workout", "delete_workout",
+    "get_summary", "query_workouts", "workout_series", "stats_workouts", "trends", "records",
+    "compare_periods", "update_workout", "delete_workout",
     "append_workout", "list_review", "confirm_review", "retry_review",
-    "current_time", "weather", "web_search", "fetch_url",
-    "list_repo_dir", "read_repo_file", "write_plan",
-    "set_reminder", "list_reminders", "cancel_reminder", "coach_check",
-    "plan_save", "plan_list", "plan_progress", "plan_mark", "usage_stats",
-    "chat_backup",
+    "weather", "web_search", "fetch_url",
+    "list_repo_dir", "read_repo_file", "view_repo_image", "refresh_data",
+    "set_reminder", "list_reminders", "cancel_reminder",
+    "plan_save", "plan_list", "plan_progress", "plan_mark",
   ];
   for (const n of names) {
     assert.ok(new RegExp(`\\b${n}:\\s*tool\\(`).test(SRC), `工具 ${n} 没注册`);
@@ -47,9 +46,11 @@ test("故障不静默：onChatError 兜底还在", () => {
   assert.match(SRC, /模型服务这会儿不可用|模型服务不可用/, "故障提示文案没了");
 });
 
-test("主动教练：定时自查、静默时段、频率闸门都还在", () => {
+test("主动教练：定时自查、静默时段、高门槛与频率闸门都还在", () => {
   assert.match(SRC, /scheduleEvery\(\s*6 \* 3600/, "主动自查的定时没挂上");
-  assert.match(SRC, /8 \* 3600_000/, "频率闸门被删了 → 会变骚扰");
+  assert.match(SRC, /12 \* 3600_000/, "频率闸门被删了 → 会变骚扰");
+  assert.match(SRC, /weight >= 75/, "高价值门槛没了");
+  assert.match(SRC, /isRecoveryProfile/, "未接入结构化恢复期判断");
   assert.match(SRC, /hour < 8 \|\| hour >= 22/, "静默时段没了 → 会半夜推送（踩过：凌晨 2 点提醒）");
   assert.match(SRC, /channel !== "tg" && channel !== "feishu"/, "网页版不该走主动推送");
   assert.match(SRC, /composeCoachNote/, "主动消息应交给模型生成，而不是固定模板");

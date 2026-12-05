@@ -3,7 +3,7 @@
 // 不调模型、不花 token，模板化输出数字，避免自动消息里出现幻觉。
 // 注：这里用显式 .ts 后缀，好让 node --test 直接跑测试（tsconfig 已开 allowImportingTsExtensions）。
 import { RUN_TYPES, num, type Row } from "./github.ts";
-import { computeLoad, mergeSessions } from "./coachload.ts";
+import { buildAbilityBaseline, computeLoad, mergeSessions, zoneSummary } from "./coachload.ts";
 
 export interface Signal {
   /** 去重键：同一天同一信号不重复推 */
@@ -156,14 +156,25 @@ export function buildSnapshot(all: Row[], now = Date.now(), daily?: DailySummary
   if (daily?.hrDayAvg) body.push(`日均心率 ${daily.hrDayAvg}`);
   if (body.length) out.push(`身体状态：${body.join("；")}`);
 
-  const last = sorted.slice(-5).reverse();
+  const load = computeLoad(dated, now);
+  const zs = zoneSummary(inRange(sorted, shift(today, -29), today));
+  if (load.trimp28 > 0 || zs.totalMin > 0) {
+    const zPart = zs.totalMin > 0 ? ` / 近30天 Z1-2 占比 ${zs.easyPct}%、Z4-5 占比 ${zs.hardPct}%` : "";
+    out.push(`负荷与强度：近7天 TRIMP ${Math.round(load.trimp7)} / ACWR ${load.acwr.toFixed(2)}${zPart}`);
+  }
+
+  const baseline = buildAbilityBaseline(dated);
+  if (baseline) out.push(baseline);
+
+  const merged = mergeSessions(sorted);
+  const last = merged.slice(-5).reverse();
   out.push("最近 5 次：");
   for (const r of last) {
     const km = num(r.distance_m) / 1000;
     const dur = num(r.duration_s);
     out.push(`- ${r.date} ${r.type} ${km.toFixed(2)}km${dur ? ` ${Math.round(dur / 60)}分钟` : ""}`
       + `${km > 0 && dur > 0 ? ` ${fmtPace(dur / km)}/km` : ""}`
-      + `${num(r.avg_hr) ? ` HR${num(r.avg_hr)}` : ""}`);
+      + `${num(r.avg_hr) ? ` HR${Math.round(num(r.avg_hr))}` : ""}`);
   }
 
   // 数据质量：碎片（<0.5km 的跑步）与同日同距离疑似重复
@@ -204,7 +215,9 @@ function inRange(rows: Row[], from: string, to: string): Row[] {
 
 /** 处方/伤病上下文：由调用方（Lead 统一接入）可选传入。 */
 export interface SignalContext {
-  /** 当前训练处方/教练备注原文，用来识别"全改骑/暂停跑/膝痛"等恢复期 */
+  /** 显式传入是否处于伤停/恢复/交叉训练期（来自结构化 user_profile） */
+  recoveryMode?: boolean;
+  /** 当前训练处方/教练备注原文（仅显式传入时参考） */
   coaching?: string;
   /** 明确处于交叉训练期（不跑步） */
   crossTraining?: boolean;
@@ -259,7 +272,8 @@ export function analyzeSignals(all: Row[], now = Date.now(), ctx?: SignalContext
   }
 
   // 3) 跑量骤降：恢复期（交叉训练/膝痛）改成按处方走，不劝补跑
-  const recoveryMode = ctx?.crossTraining === true
+  const recoveryMode = ctx?.recoveryMode === true
+    || ctx?.crossTraining === true
     || /全改骑|暂停跑|PFPS|膝|髌骨/.test(ctx?.coaching || "");
   const km7 = runKm(last7), kmPrev = runKm(prev7);
   if (kmPrev >= 8 && km7 < kmPrev * 0.6) {

@@ -30,7 +30,7 @@ function toolNames(): string[] {
 
 test("每个注册的工具都在规则里点名（不许有黑盒工具）", () => {
   const tools = toolNames();
-  assert.ok(tools.length >= 28, `工具数量异常：${tools.length}`);
+  assert.ok(tools.length >= 24 && tools.length <= 28, `工具数量异常：${tools.length}`);
   const rules = rulesText();
   const missing = tools.filter((t) => !rules.includes(t));
   assert.deepEqual(missing, [], `规则里没提到的工具：${missing.join(", ")}`);
@@ -43,10 +43,10 @@ test("规则块不能被 maxTokens 截断", () => {
   assert.ok(rules.length < cap - 100, `规则正文 ${rules.length} 字，已顶到 ${cap} 上限`);
 });
 
-test("计划只走 plan_save，write_plan 只写自由文本", () => {
-  const rules = rulesText();
-  assert.match(rules, /别拿它存训练计划|不要用 write_plan 存训练计划/, "计划与笔记的分工没写进规则");
-  assert.match(SRC, /训练计划请用 plan_save/, "write_plan 的工具描述没说清分工");
+test("计划只走 plan_save，已移除冗余的 write_plan", () => {
+  const tools = toolNames();
+  assert.equal(tools.includes("plan_save"), true, "缺少 plan_save");
+  assert.equal(tools.includes("write_plan"), false, "write_plan 应当已移除");
 });
 
 test("目标只能来自用户：规则里不许写死个人赛事", () => {
