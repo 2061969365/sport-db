@@ -3186,5 +3186,5 @@ date,tag,key,time_utc,time_beijing,uid_hash,sid_hash,update_utc,value_json
 2026-12-05,daily_report,calories,1796443200,2026-12-05 12:00:00 +08:00,,610037c4,,"{""calories"":559}"
 2026-12-05,daily_report,heart_rate,1796443200,2026-12-05 12:00:00 +08:00,,610037c4,,"{""avg_hr"":143,""min_hr"":100,""max_hr"":183}"
 2026-12-05,daily_report,steps,1796443200,2026-12-05 12:00:00 +08:00,,610037c4,,"{""steps"":12249,""distance"":7266,""calories"":558.7}"
-2026-12-06,daily_report,calories,1796529600,2026-12-06 12:00:00 +08:00,,610037c4,,"{""calories"":1}"
-2026-12-06,daily_report,steps,1796529600,2026-12-06 12:00:00 +08:00,,610037c4,,"{""steps"":13,""distance"":7,""calories"":0.5}"
+2026-12-06,daily_report,calories,1796529600,2026-12-06 12:00:00 +08:00,,610037c4,,"{""calories"":2}"
+2026-12-06,daily_report,steps,1796529600,2026-12-06 12:00:00 +08:00,,610037c4,,"{""steps"":57,""distance"":33,""calories"":2.3}"
