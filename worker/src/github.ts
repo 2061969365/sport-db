@@ -1185,21 +1185,27 @@ export async function fetchLatestMiSyncRun(env: Env, sinceMs: number): Promise<M
   }
 }
 
-/** 对比同步前 id 列表与同步后全量行，返回新增且日期有效的记录（按日期+开始时间升序）。 */
-export function diffNewWorkouts(beforeIds: string[], after: Row[]): Row[] {
+/** 对比同步前 id 列表与同步后全量行，返回新增且日期有效的记录（按日期+开始时间升序）；传 sinceDate 时只统计该日期及之后的记录。 */
+export function diffNewWorkouts(beforeIds: string[], after: Row[], sinceDate?: string): Row[] {
   const seen = new Set(beforeIds.filter(Boolean));
+  const minDate = sinceDate && DATE_RE.test(sinceDate) ? sinceDate : "";
   return after
-    .filter((r) => Boolean(r.id) && !seen.has(r.id) && DATE_RE.test(r.date || ""))
+    .filter((r) => Boolean(r.id) && !seen.has(r.id) && DATE_RE.test(r.date || "") && (!minDate || (r.date || "") >= minDate))
     .sort((a, b) =>
       String(a.date || "").localeCompare(String(b.date || ""))
       || num(a.start_utc) - num(b.start_utc));
 }
 
-/** 把同步新增的记录格式化成可直接发给用户的回执文本。 */
-export function formatSyncDiff(added: Row[]): string {
+/** 把同步新增的记录格式化成可直接发给用户的回执文本（默认最多展示最新 maxItems 条防刷屏）。 */
+export function formatSyncDiff(added: Row[], maxItems = 15): string {
   if (!added.length) return "✅ 小米云端同步完成，暂无新增运动记录。";
+  const cap = Math.max(1, maxItems);
+  const shown = added.length > cap ? added.slice(-cap) : added;
   const lines = [`✅ 小米云端同步完成，新增 ${added.length} 条记录：`];
-  for (const r of added) {
+  if (added.length > cap) {
+    lines.push(`（仅展示最新 ${cap} 条，其余 ${added.length - cap} 条已省略）`);
+  }
+  for (const r of shown) {
     const km = num(r.distance_m) / 1000;
     const dur = num(r.duration_s);
     const pace = km > 0 && dur > 0 ? ` ${fmtPace(dur / km)}` : "";

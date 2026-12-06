@@ -1008,15 +1008,17 @@ export class SportDbAgent extends Think<Env> {
    * 后台追踪 GitHub Actions mi-sync 同步结果（由 refresh_data 工具调度）：
    * 每 45 秒查一次，最多追 8 次（约 6 分钟），成功后清缓存、算新增并主动推送。
    */
-  async pollMiSync(payload: { triggeredAt?: number; beforeIds?: string[]; attempt?: number }): Promise<void> {
+  async pollMiSync(payload: { triggeredAt?: number; beforeIds?: string[]; sinceDate?: string; attempt?: number }): Promise<void> {
     const triggeredAt = Number(payload?.triggeredAt || Date.now());
     const beforeIds = Array.isArray(payload?.beforeIds) ? payload.beforeIds : [];
+    const sinceDate = payload?.sinceDate
+      || new Date(Date.now() - 7 * 864e5 + 8 * 36e5).toISOString().slice(0, 10);
     const attempt = Math.max(1, Number(payload?.attempt || 1));
     try {
       const status = await fetchLatestMiSyncRun(this.env, triggeredAt);
       if (status.state === "pending" || status.state === "running" || status.state === "unknown") {
         if (attempt < 8) {
-          await this.schedule(45, "pollMiSync", { triggeredAt, beforeIds, attempt: attempt + 1 });
+          await this.schedule(45, "pollMiSync", { triggeredAt, beforeIds, sinceDate, attempt: attempt + 1 });
           return;
         }
         const timeoutMsg = "⏱️ 小米云端同步超过 6 分钟还没看到完成状态，请稍后看下 GitHub Actions 或再问我。";
@@ -1035,7 +1037,7 @@ export class SportDbAgent extends Think<Env> {
       const sql = this.sqlFn();
       invalidateAllDataCache(sql);
       const after = await loadWorkouts(this.env, sql);
-      const added = diffNewWorkouts(beforeIds, after);
+      const added = diffNewWorkouts(beforeIds, after, sinceDate);
       let body = formatSyncDiff(added);
 
       if (added.length > 0 && !isPaused(this.env)) {
@@ -1705,6 +1707,7 @@ export class SportDbAgent extends Think<Env> {
             await self.schedule(45, "pollMiSync", {
               triggeredAt: Date.now(),
               beforeIds,
+              sinceDate: cutoff,
               attempt: 1,
             }).catch((e) => console.error("[pollMiSync-schedule-fail]", String(e).slice(0, 120)));
           }

@@ -38,6 +38,24 @@ test("diffNewWorkouts & formatSyncDiff：识别新增、去重与空新增文案
   assert.match(msg, /新增 1 条/);
   assert.match(msg, /2026-12-06 outdoor_running 5\.20km 24分钟 4'35[”"]\/km HR158/);
   assert.match(formatSyncDiff([]), /暂无新增运动记录/);
+
+  // 传入 sinceDate 时，只统计窗口内的新增，忽略早于窗口的历史旧记录
+  const withOld = [
+    makeRow({ id: "old-2023", date: "2023-10-01" }),
+    makeRow({ id: "old-1101", date: "2026-11-01" }),
+    ...after,
+  ];
+  const scoped = diffNewWorkouts(beforeIds, withOld, "2026-11-22");
+  assert.deepEqual(scoped.map((r) => r.id), ["r3"]);
+
+  // 超过 15 条时只展示最新 15 条，防止刷屏
+  const many = Array.from({ length: 20 }, (_, i) =>
+    makeRow({ id: `m-${i}`, date: `2026-12-${String(i + 1).padStart(2, "0")}` }));
+  const capped = formatSyncDiff(many);
+  assert.match(capped, /新增 20 条记录/);
+  assert.match(capped, /仅展示最新 15 条，其余 5 条已省略/);
+  assert.doesNotMatch(capped, /2026-12-01 /);
+  assert.match(capped, /2026-12-20 /);
 });
 
 test("buildAbilityBaseline：准确算出各距离最佳、最高心率与 E/T/I 区间", () => {
