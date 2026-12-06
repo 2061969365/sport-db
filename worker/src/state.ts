@@ -58,7 +58,12 @@ export async function writeStateJson(env: Env, path: string, value: unknown, mes
   const loc = stateLoc(env);
   if (!loc) return false;
   const body = JSON.stringify(value, null, 1);
-  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(body)));
+  const bytes = new TextEncoder().encode(body);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 8192)));
+  }
+  const b64 = btoa(bin);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const cur = await fetch(`${API}/${loc.repo}/contents/${path}?ref=main`, { headers: headers(loc) });

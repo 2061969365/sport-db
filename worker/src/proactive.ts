@@ -33,17 +33,19 @@ export function bjWeekday(now = Date.now()): string {
 
 function fmtPace(secPerKm: number): string {
   if (!Number.isFinite(secPerKm) || secPerKm <= 0) return "—";
-  const m = Math.floor(secPerKm / 60);
-  const s = Math.round(secPerKm % 60);
+  const rounded = Math.round(secPerKm);
+  const m = Math.floor(rounded / 60);
+  const s = rounded % 60;
   return `${m}'${String(s).padStart(2, "0")}"`;
 }
 
 function agg(rows: Row[]) {
-  const runs = rows.filter((r) => RUN_TYPES.includes(r.type || ""));
+  const merged = mergeSessions(rows);
+  const runs = merged.filter((r) => RUN_TYPES.includes(r.type || ""));
   const km = runs.reduce((a, r) => a + num(r.distance_m), 0) / 1000;
   const dur = runs.reduce((a, r) => a + num(r.duration_s), 0);
   const hr = runs.filter((r) => num(r.avg_hr) > 0);
-  const rides = rows.filter((r) => (r.type || "").includes("riding"));
+  const rides = merged.filter((r) => (r.type || "").includes("riding"));
   return {
     runs: runs.length,
     km,
@@ -163,7 +165,7 @@ export function buildSnapshot(all: Row[], now = Date.now(), daily?: DailySummary
     out.push(`负荷与强度：近7天 TRIMP ${Math.round(load.trimp7)} / ACWR ${load.acwr.toFixed(2)}${zPart}`);
   }
 
-  const baseline = buildAbilityBaseline(dated);
+  const baseline = buildAbilityBaseline(dated, now);
   if (baseline) out.push(baseline);
 
   const merged = mergeSessions(sorted);
@@ -172,8 +174,12 @@ export function buildSnapshot(all: Row[], now = Date.now(), daily?: DailySummary
   for (const r of last) {
     const km = num(r.distance_m) / 1000;
     const dur = num(r.duration_s);
+    const isRide = (r.type || "").includes("riding");
+    const speedOrPace = km > 0 && dur > 0
+      ? (isRide ? ` ${(km / (dur / 3600)).toFixed(1)}km/h` : ` ${fmtPace(dur / km)}/km`)
+      : "";
     out.push(`- ${r.date} ${r.type} ${km.toFixed(2)}km${dur ? ` ${Math.round(dur / 60)}分钟` : ""}`
-      + `${km > 0 && dur > 0 ? ` ${fmtPace(dur / km)}/km` : ""}`
+      + speedOrPace
       + `${num(r.avg_hr) ? ` HR${Math.round(num(r.avg_hr))}` : ""}`);
   }
 

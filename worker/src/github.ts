@@ -326,9 +326,15 @@ export async function loadDailySummary(
   caloriesLast?: number; hrDayAvg?: number; stressLast?: number;
 } | null> {
   const today = new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
-  const year = today.slice(0, 4);
-  const g = await cachedGetFile(env, sql, `data/daily/${year}.csv`).catch(() => null);
-  if (!g?.text) return null;
+  const year = Number(today.slice(0, 4));
+  const paths = today.slice(5) <= "01-07"
+    ? [`data/daily/${year - 1}.csv`, `data/daily/${year}.csv`]
+    : [`data/daily/${year}.csv`];
+  const files = await Promise.all(
+    paths.map((p) => cachedGetFile(env, sql, p).catch(() => null)),
+  );
+  const csvTexts = files.map((g) => g?.text || "").filter(Boolean);
+  if (!csvTexts.length) return null;
 
   const sleeps = new Map<string, { min: number; score: number }>();
   const rhrs = new Map<string, number>();
@@ -336,7 +342,8 @@ export async function loadDailySummary(
   const cals = new Map<string, number>();
   const dayHr = new Map<string, number>();
   const stress = new Map<string, number>();
-  for (const r of parseCSV(g.text)) {
+  for (const text of csvTexts) {
+    for (const r of parseCSV(text)) {
     const date = r.date || "";
     if (!date || date > today) continue;
     if (r.tag !== "daily_report") continue;
@@ -360,6 +367,7 @@ export async function loadDailySummary(
     } else if (r.key === "stress") {
       const n = Number(v.avg_stress);
       if (n > 0) stress.set(date, n);
+    }
     }
   }
   if (!sleeps.size && !rhrs.size && !steps.size && !cals.size && !dayHr.size && !stress.size) return null;
@@ -413,7 +421,8 @@ export function grpOf(t: string): string {
 }
 
 export function fmtPace(secPerKm: number): string {
-  return `${Math.floor(secPerKm / 60)}'${String(Math.round(secPerKm % 60)).padStart(2, "0")}”/km`;
+  const rounded = Math.round(secPerKm);
+  return `${Math.floor(rounded / 60)}'${String(rounded % 60).padStart(2, "0")}”/km`;
 }
 
 function bjToday(): string {
@@ -1011,11 +1020,10 @@ export async function toolAppendWorkout(
   args: {
     type?: string; date?: string; distance_m?: number; duration_s?: number;
     avg_hr?: number; calories?: number; steps?: number; cadence?: number;
-    confirmed?: boolean;
+    source?: string; confirmed?: boolean;
   },
   sql?: SqlTag,
 ): Promise<string> {
-  void all;
   if (!env.GH_PAT) {
     return "失败：写库未授权（Worker 缺 GH_PAT，当前只读模式），补录做不了。";
   }
@@ -1033,11 +1041,19 @@ export async function toolAppendWorkout(
   if (distM <= 0 && dur <= 0) {
     return "失败：距离和时长至少要给一个能用的数字（distance_m 单位米，duration_s 单位秒）。";
   }
+  const src = args.source === "image" ? "image" : "manual";
   const startUtc = Math.floor(Date.parse(`${date}T12:00:00+08:00`) / 1000);
+  const baseId = `${src}-${startUtc}-${wtype}-${distM}`;
+  const existingIds = new Set(all.map((r) => r.id));
+  let wid = baseId;
+  let seq = 2;
+  while (existingIds.has(wid)) {
+    wid = `${baseId}-${seq++}`;
+  }
   const numOr = (v: unknown) => (v == null || v === "" ? "" : String(Math.trunc(Number(v) || 0)));
   const row: Record<string, string> = {
-    // 同日同类型同距离可能是两次训练：用秒级时间戳 + 距离，避免被去重吞掉
-    id: `manual-${startUtc}-${wtype}-${distM}`,
+    // 同日同类型同距离可能是两次训练：已有同 id 时自动加递增后缀避免被吞
+    id: wid,
     date,
     start_utc: String(startUtc),
     start_beijing: `${date} 12:00:00 +08:00`,
@@ -1053,9 +1069,9 @@ export async function toolAppendWorkout(
     calories: numOr(args.calories), steps: numOr(args.steps), cadence: numOr(args.cadence),
     avg_stride: "", total_climbing: "",
     uid_hash: "", sid_hash: "",
-    has_track: "0", source: "manual",
+    has_track: "0", source: src,
     confidence: "1.0",
-    value_json: JSON.stringify({ manual: { type: wtype, date, distance_m: distM, duration_s: dur } }),
+    value_json: JSON.stringify({ [src]: { type: wtype, date, distance_m: distM, duration_s: dur } }),
   };
   if (!args.confirmed) {
     return `预览（尚未写入）：${date} ${wtype} ${distM ? distM / 1000 + "km" : "距离未知"}/${dur ? dur + "s" : "时长未知"}`
@@ -1245,24 +1261,34 @@ export async function toolWorkoutSeries(
   const wid = String(opts.workout_id || "").trim();
   const limit = Math.min(300, Math.max(10, Number(opts.limit) || 60));
   const sec = String(opts.resolution || "min").toLowerCase().startsWith("s");
-  const now = new Date().getUTCFullYear();
-  const year = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(0, 4) : String(now);
+  const nowYear = Number(bjToday().slice(0, 4));
+  const years = /^\d{4}-\d{2}-\d{2}$/.test(date) ? [date.slice(0, 4)] : [String(nowYear), String(nowYear - 1)];
 
   if (sec) {
-    const wg = await cachedGetFile(env, sql, `data/workouts/${year}.csv`).catch(() => null);
-    const all = wg?.text ? parseCSV(wg.text) : [];
-    const picked = wid
-      ? all.filter((r) => r.id === wid)
-      : date
-        ? all.filter((r) => r.date === date)
-        : (() => {
-            const last = all.length ? all[all.length - 1].date : "";
-            return all.filter((r) => r.date === last);
-          })();
+    let usedSecYear = years[0];
+    let picked: Record<string, string>[] = [];
+    for (const y of years) {
+      const wg = await cachedGetFile(env, sql, `data/workouts/${y}.csv`).catch(() => null);
+      const all = wg?.text ? parseCSV(wg.text) : [];
+      if (!all.length) continue;
+      const hit = wid
+        ? all.filter((r) => r.id === wid)
+        : date
+          ? all.filter((r) => r.date === date)
+          : (() => {
+              const last = all[all.length - 1].date;
+              return all.filter((r) => r.date === last);
+            })();
+      if (hit.length) {
+        picked = hit;
+        usedSecYear = y;
+        break;
+      }
+    }
     if (!picked.length) return `没有 ${wid || date || "最近"} 的运动记录。`;
     const out: string[] = [];
     for (const w of picked.slice(0, 5)) {
-      const g = await cachedGetFile(env, sql, `data/series_sec/${year}/${w.id}.csv`).catch(() => null);
+      const g = await cachedGetFile(env, sql, `data/series_sec/${usedSecYear}/${w.id}.csv`).catch(() => null);
       if (!g?.text) { out.push(`${w.date} ${w.id}：没有秒级明细（可能这场太早或没同步到）。`); continue; }
       const rows = parseCSV(g.text);
       if (!rows.length) { out.push(`${w.date} ${w.id}：秒级明细为空。`); continue; }
@@ -1278,10 +1304,9 @@ export async function toolWorkoutSeries(
         out.push(`  ${hhmmss}  ${r.hr ? r.hr + " bpm" : "—"}  ${r.cadence ? r.cadence + " spm" : "—"}`);
       }
     }
-    return `秒级明细（data/series_sec/${year}/）：\n` + out.join("\n");
+    return `秒级明细（data/series_sec/${usedSecYear}/）：\n` + out.join("\n");
   }
 
-  const years = /^\d{4}-\d{2}-\d{2}$/.test(date) ? [date.slice(0, 4)] : [String(now), String(now - 1)];
   let rows: Record<string, string>[] = [];
   let usedYear = "";
   for (const y of years) {

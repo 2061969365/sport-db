@@ -102,7 +102,7 @@ export function planSignals(plan: Plan, today: string): { key: string; weight: n
   const last = missed[missed.length - 1];
   return [{
     key: `plan-missed-${last.date}`,
-    weight: 62,
+    weight: 76,
     text: `计划里 **${missed.length} 次**训练还没打卡，最近一次是 ${last.date}（${last.target || last.type}）。`
       + "是练了没记，还是没练成？练了就发我截图补上；没练的话我们把后面的安排往顺延一下。",
   }];

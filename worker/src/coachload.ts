@@ -264,7 +264,7 @@ export function zoneSummary(rows: LoadRow[]): ZoneSummary {
  * 基于全历史跑步记录计算真实跑力基线：
  * 1K/3K/5K/10K 最佳配速、最长单次、实测最高心率，以及推算的 E/T/I 参考训练区间。
  */
-export function buildAbilityBaseline(rows: LoadRow[]): string {
+export function buildAbilityBaseline(rows: LoadRow[], now = Date.now()): string {
   const runs = rows.filter((r) => RUN_TYPES.has(String(r.type ?? "")) && num(r.distance_m) > 0);
   if (!runs.length) return "";
 
@@ -306,11 +306,17 @@ export function buildAbilityBaseline(rows: LoadRow[]): string {
     }
   }
 
-  let maxHr = 0;
-  for (const r of rows) {
-    const hr = num(r.max_hr);
-    if (hr >= 120 && hr <= 225 && hr > maxHr) maxHr = Math.round(hr);
-  }
+  const yearAgo = shift(bjToday(now), -365);
+  const pickMaxHr = (pool: LoadRow[]) => {
+    let best = 0;
+    for (const r of pool) {
+      const hr = num(r.max_hr);
+      if (hr >= 120 && hr <= 210 && hr > best) best = Math.round(hr);
+    }
+    return best;
+  };
+  // 优先用近 12 个月跑步记录的最高心率，避免被几年前的设备毛刺拉偏；没有再回退到全历史跑步记录。
+  const maxHr = pickMaxHr(runs.filter((r) => String(r.date ?? "") >= yearAgo)) || pickMaxHr(runs);
 
   const parts: string[] = [];
   if (b1k) parts.push(`1K最佳 ${fmtPaceSec(b1k.pace)}/km(${b1k.date})`);

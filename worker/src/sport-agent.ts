@@ -14,7 +14,7 @@ import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from
 import { listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
 import { extractUsage, formatUsage, type DayMetric } from "./metrics";
 import { gatewayError, nonStreamToSse, sseFromResponse, sseText, type ChatCompletionLike } from "./gateway";
-import { countImageParts, hasImagePart, injectImageParts } from "./imageparts";
+import { countImageParts, hasImagePart, hasRecentImageMarker, injectImageParts } from "./imageparts";
 import { autoRetryReviews, imageDataUrl, retryReview, UA_BROWSER } from "./photo.ts";
 import { ghDeleteFile, ghGetFile } from "./github.ts";
 import {
@@ -199,9 +199,8 @@ export class SportDbAgent extends Think<Env> {
   async onStart(): Promise<void> {
     await this.currentCfg(true).catch(() => null);
     await this.restoreReminders().catch(() => null);
-    // 收图失败的后台重试：免费网关会整站抽风，等它恢复后自动补录。
-    // 网关暂停期间不排这个任务（否则每 15 分钟白打一次网关）。
-    if (!isPaused(this.env)) {
+    // 收图失败的后台重试：只在长期通道实例（tg-/fs-）上挂载，避免临时 pwa-* 会话白耗调度与配额。
+    if (!isPaused(this.env) && (this.name.startsWith("tg-") || this.name.startsWith("fs-"))) {
       await this.scheduleEvery(900, "visionRetry", { v: 1 }).catch(() => null);
     }
   }
@@ -365,7 +364,7 @@ export class SportDbAgent extends Think<Env> {
         .filter((m) => m !== cfg.model);
       // 图片轮必须用视觉模型：在轮换层决定，send() 不再偷偷改模型，
       // 否则 429 换模型/400 重试/备用网关三条兜底都会被同一个模型覆盖掉。
-      const hasImg = countImageParts(sendBody) > 0 || !!sendBody && sendBody.includes("@@IMG@@");
+      const hasImg = countImageParts(sendBody) > 0 || hasRecentImageMarker(sendBody);
       const primary = hasImg ? (env.IMAGE_MODEL || "mimo-v2.6-flash-free") : cfg.model;
       const models = [...new Set([primary, ...fallbackModels])];
       let freeLimit = false;
@@ -675,8 +674,9 @@ export class SportDbAgent extends Think<Env> {
   }
 
   /** 提醒到点：由调度器调用，把话推到当前通道。 */
-  async fireReminder(payload: { text?: string; once?: boolean }): Promise<void> {
+  async fireReminder(payload: { id?: string; text?: string; once?: boolean }): Promise<void> {
     const text = String(payload?.text || "").trim() || "该训练了。";
+    const rid = String(payload?.id || "").trim();
     // 先判时段/暂停，再决定要不要花一次模型调用：以前是先调模型再丢掉 nudge，白烧额度。
     const hour = bjHour();
     const quiet = hour >= 22 || hour < 7;
@@ -706,7 +706,12 @@ export class SportDbAgent extends Think<Env> {
       this.sql`INSERT OR REPLACE INTO pwa_reply(slot, text, at) VALUES ('latest', ${body}, ${Date.now()})`;
       this.sql`CREATE TABLE IF NOT EXISTS reminders(id TEXT PRIMARY KEY, when_spec TEXT, text TEXT, kind TEXT, at INTEGER)`;
       if (payload?.once) {
-        this.sql`DELETE FROM reminders WHERE text = ${text} AND kind = 'once'`;
+        if (rid) {
+          this.sql`DELETE FROM reminders WHERE id = ${rid} AND kind = 'once'`;
+        } else {
+          this.sql`DELETE FROM reminders WHERE text = ${text} AND kind = 'once'`;
+        }
+        await this.persistReminders();
       }
       this.sql`CREATE TABLE IF NOT EXISTS reminder_log(id TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
       this.sql`INSERT OR REPLACE INTO reminder_log(id, text, at) VALUES (${`${text}-${Date.now()}`}, ${body}, ${Date.now()})`;
@@ -761,9 +766,10 @@ export class SportDbAgent extends Think<Env> {
       }
       target = d;
     }
-    const s = await this.schedule(target, "fireReminder", { text: body, once: kind === "once" },
+    const rid = `rem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const s = await this.schedule(target, "fireReminder", { id: rid, text: body, once: kind === "once" },
       { idempotent: kind !== "once" });
-    const id = String(s?.id || "");
+    const id = rid || String(s?.id || "");
     const whenText = typeof target === "string" ? target : bjIso(target);
     this.sql`INSERT OR REPLACE INTO reminders(id, when_spec, text, kind, at) VALUES (${id}, ${whenText}, ${body}, ${kind}, ${Date.now()})`;
     // 落仓备份：换账号/DO 重建后能自动恢复（内容无隐私代价）
@@ -812,6 +818,8 @@ export class SportDbAgent extends Think<Env> {
       try {
         for (const s of await this.listSchedules()) {
           const p = (s as { payload?: { id?: string } }).payload;
+          const sid = String((s as { id?: string }).id || "");
+          if (sid) pending.add(sid);
           if (p?.id) pending.add(String(p.id));
         }
       } catch { /* 拿不到就算了，下面幂等 */ }
@@ -1578,7 +1586,7 @@ export class SportDbAgent extends Think<Env> {
         },
       }),
       append_workout: tool({
-        description: "纯文字补录一条运动（如昨天跑了5km），分两步：先不带confirmed拿预览，用户确认后再带confirmed=true写入。type从枚举选，date用YYYY-MM-DD，distance_m单位米，duration_s单位秒。",
+        description: "纯文字或识图补录一条运动（如昨天跑了5km），分两步：先不带confirmed拿预览，用户确认后再带confirmed=true写入。type从枚举选，date用YYYY-MM-DD，distance_m单位米，duration_s单位秒。",
         inputSchema: z.object({
           type: z.enum(WORKOUT_TYPES as [string, ...string[]]).default("outdoor_running"),
           date: z.string().optional(),
@@ -1588,9 +1596,10 @@ export class SportDbAgent extends Think<Env> {
           calories: z.number().optional(),
           steps: z.number().optional(),
           cadence: z.number().optional(),
+          source: z.enum(["manual", "image"]).optional(),
           confirmed: z.boolean().default(false),
         }),
-        execute: async (args: { type?: string; date?: string; distance_m?: number; duration_s?: number; avg_hr?: number; calories?: number; steps?: number; cadence?: number; confirmed?: boolean }) => {
+        execute: async (args: { type?: string; date?: string; distance_m?: number; duration_s?: number; avg_hr?: number; calories?: number; steps?: number; cadence?: number; source?: string; confirmed?: boolean }) => {
           const all = await loadWorkouts(env, sql);
           return toolAppendWorkout(env, all, args, sql);
         },

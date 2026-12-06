@@ -255,7 +255,7 @@ export default {
           const guide =
             `[用户发来一张运动截图，已存档为 ${saved.imgPath}，图片就在这条消息里]\n`
             + "请先看清图上的数据（类型/距离/时长/配速/心率/日期），再按规则入库：\n"
-            + "1) 用 append_workout 入库，date 用图上日期，source 写 image，note 里带上图片路径；\n"
+            + "1) 用 append_workout 入库，传 type/date/distance_m/duration_s/avg_hr/calories/steps/cadence，且 source 写 \"image\"；\n"
             + "2) 任何一项看不清或不确定就别猜：把不确定的字段留空，并在回复里说明；\n"
             + "3) 图上不是运动记录（聊天/广告/无关图片）就直接告诉我不入库；\n"
             + "4) 同一次训练已经有记录（同日同距离）就别重复写，提醒我一声；\n"
@@ -436,8 +436,19 @@ export default {
       }
     }
 
-    // ---------------- 网页版轮询：长 turn 完成后来这里取答复 ----------------
+    // ---------------- 诊断接口：必须鉴权（ADMIN_TOKEN 或 PWA_TOKEN） ----------------
     if (url.pathname === "/api/diag" && request.method === "GET") {
+      const expected = env.ADMIN_TOKEN || env.PWA_TOKEN || "";
+      if (!expected) {
+        return Response.json({ error: "diag disabled (no ADMIN_TOKEN/PWA_TOKEN)" }, { status: 403 });
+      }
+      const got = request.headers.get("x-admin-token")
+        || request.headers.get("x-pwa-token")
+        || url.searchParams.get("token")
+        || "";
+      if (got !== expected) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
       const sess = String(url.searchParams.get("session") || "");
       if (!/^[A-Za-z0-9-]{3,64}$/.test(sess)) {
         return Response.json({ error: "session 不合法" }, { status: 400 });
@@ -481,7 +492,16 @@ export default {
       }
     }
 
-    return (await routeAgentRequest(request, env)) ?? new Response("Not found", { status: 404 });
+    const adminToken = env.ADMIN_TOKEN || "";
+    if (adminToken) {
+      const auth = request.headers.get("authorization") || "";
+      const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      const got = request.headers.get("x-admin-token") || bearer;
+      if (got === adminToken) {
+        return (await routeAgentRequest(request, env)) ?? new Response("Not found", { status: 404 });
+      }
+    }
+    return new Response("Not found", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;
 

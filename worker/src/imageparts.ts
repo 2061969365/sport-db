@@ -65,3 +65,23 @@ export function countImageParts(bodyText: string | null): number {
   const re = /"type":\s*"image_url"/g;
   return (bodyText.match(re) || []).length;
 }
+
+/** 仅检查最近 4 条消息里是否有 @@IMG@@ 标记（与 injectImageParts 范围一致）。 */
+export function hasRecentImageMarker(bodyText: string | null): boolean {
+  if (!bodyText || !bodyText.includes("@@IMG@@")) return false;
+  try {
+    const b = JSON.parse(bodyText) as { messages?: { content?: unknown }[] };
+    if (!Array.isArray(b?.messages)) return false;
+    for (const m of b.messages.slice(-4)) {
+      const txt = typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? (m.content as { text?: string }[]).map((p) => p?.text || "").join(" ")
+          : "";
+      if (MARKER.test(txt)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}

@@ -48,6 +48,8 @@ export interface Env {
   VISION_API_KEY?: string;
   /** 可选：网页版口令。配了之后 /api/chat 必须带 x-pwa-token，否则 401。 */
   PWA_TOKEN?: string;
+  /** 可选：运维口令。配了之后允许访问 /api/diag 与 /agents 调试路由。 */
+  ADMIN_TOKEN?: string;
   /** 网关暂停开关：设 "1" 时完全不调用网关（聊天回维护提示，图片只存不识别）。 */
   GATEWAY_PAUSED?: string;
   SportDbAgent: DurableObjectNamespace<SportDbAgent>;

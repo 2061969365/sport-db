@@ -16,13 +16,13 @@ export const UA_BROWSER =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
   + "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
-/** 收图用的运行时模型配置（/model 切了模型，收图也跟着走）。 */
+/** 收图用的运行时模型配置：优先走专用视觉模型 IMAGE_MODEL（主对话模型常不支持大图）。 */
 async function runtimeModelCfg(env: Env): Promise<{ endpoint: string; model: string }> {
   try {
     const loaded = await loadCfg(env);
-    return { endpoint: loaded.cfg.endpoint, model: loaded.cfg.model };
+    return { endpoint: loaded.cfg.endpoint, model: env.IMAGE_MODEL || loaded.cfg.model };
   } catch {
-    return { endpoint: env.VISION_ENDPOINT, model: env.VISION_MODEL };
+    return { endpoint: env.VISION_ENDPOINT, model: env.IMAGE_MODEL || env.VISION_MODEL };
   }
 }
 
@@ -104,7 +104,7 @@ export async function waitForImage(env: Env, url: string, tries = 7, gapMs = 300
 
 /** 免费网关限流时按模型换着试：不同模型额度独立，一个 429 不代表全都不可用。
  *  这几个都实测能读运动截图（2026-10-28 在 zen 网关上验过）。 */
-export const VISION_FALLBACK_MODELS = ["deepseek-v4.1-flash-free", "nemotron-3.5-super-vl-free"];
+export const VISION_FALLBACK_MODELS = ["mimo-v2.6-flash-free", "nemotron-3.5-super-vl-free"];
 
 export interface VisionOpts {
   tries?: number;
