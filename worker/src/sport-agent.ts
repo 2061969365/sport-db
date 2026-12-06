@@ -569,7 +569,7 @@ export class SportDbAgent extends Think<Env> {
     // 切换：先构成目标配置，体检过了再落盘
     if (cmd.action === "set-url") {
       const ep = normalizeEndpoint(cmd.endpoint);
-      if (!ep) return "失败：网关地址不合法。例：/model url https://panel.forluseword.kdns.fr/v1";
+      if (!ep) return "失败：网关地址不合法。例：/model url https://panel.popq.cc.cd/v1";
       const cur = await this.currentCfg(true);
       const probe = await probeCfg({ ...cur, endpoint: ep }, probeImg, this.env.VISION_API_KEY, this.env.IMAGE_MODEL);
       if (!probe.ok) {

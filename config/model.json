@@ -1,5 +1,5 @@
 {
- "endpoint": "https://panel.forluseword.kdns.fr/v1/chat/completions",
+ "endpoint": "https://panel.popq.cc.cd/v1/chat/completions",
  "model": "deepseek-v4.1-flash-free",
  "streaming": true,
  "savedAt": 1795348954375,

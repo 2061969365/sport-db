@@ -20,11 +20,11 @@ new_sqlite_classes = ["SportDbAgent"]
 # 公开仓库 2061969365/sport-db，分支 main。
 # Bot 从 GitHub Contents API 读写 data/workouts/<年>.csv + data/daily/<年>.csv。
 REPO = "2061969365/sport-db"
-# 主网关：2026-11-22 从 zen.uflash.ccwu.cc 换到 panel.forluseword.kdns.fr（带真 key）。
+# 主网关：2026-12-06 从 panel.forluseword.kdns.fr 换到 panel.popq.cc.cd（带真 key）。
 # 运行时配置存在数据仓 config/model.json（/model 命令改），这里只是「默认值」，
 # 即 /model reset 的落点；两边保持一致，免得重置后回到旧网关。
 # 换模型/网关前务必 /model test 或 /model <名>（会自动体检：对话/工具/读图）。
-VISION_ENDPOINT = "https://panel.forluseword.kdns.fr/v1/chat/completions"
+VISION_ENDPOINT = "https://panel.popq.cc.cd/v1/chat/completions"
 VISION_MODEL = "deepseek-v4.1-flash-free"
 # 流式：打开（与 DSH 直连该网关的行为一致）。
 # 历史教训：之前判断"流式坏了"其实是 reasoning_effort=xhigh 不被上游支持造成的假象；
