@@ -13,8 +13,10 @@ test("底线还在：预览确认、不编数字、安全优先、工具边界",
   assert.match(SRC, /等他说确认再写/, "两阶段确认没了");
   assert.match(SRC, /绝不编/, "防幻觉约束没了");
   assert.match(SRC, /疼、晕、胸闷、夜间心悸永远压过任何训练计划/, "安全优先被删了");
-  assert.match(SRC, /【工具边界】/, "工具清单没了");
-  assert.match(SRC, /【先问清楚，禁止脑补】/, "缺信息先问、禁止脑补的规则没了");
+  assert.match(SRC, /【场景协议】/, "场景协议没了");
+  assert.match(SRC, /【回答示例】/, "正反示例没了");
+  assert.match(SRC, /一次性问清 2~4 个最关键问题并停住等回答/, "缺信息先问并停住等回答的规则没了");
+  assert.match(SRC, /调 set_context 更新 user_profile/, "记忆落盘触发规则没了");
 });
 
 test("铁律：仍然明确禁止用 workspace 内置文件工具", () => {

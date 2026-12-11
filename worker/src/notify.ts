@@ -62,14 +62,64 @@ export function tgApi(env: Env, method: string, payload: unknown) {
   });
 }
 
+function escHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * 轻量 Markdown → Telegram HTML 转换：
+ * 保留代码块/行内代码原样转义，将标题、加粗、链接、无序列表转为 TG 支持的 HTML。
+ */
+export function mdToTgHtml(md: string): string {
+  const slots: string[] = [];
+  const hold = (html: string): string => {
+    const idx = slots.length;
+    slots.push(html);
+    return `\u0000TGSLOT${idx}\u0000`;
+  };
+
+  let s = String(md ?? "");
+  // 1) 保护代码块
+  s = s.replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_m, code: string) =>
+    hold(`<pre><code>${escHtml(code.replace(/\n$/, ""))}</code></pre>`));
+  // 2) 保护行内代码
+  s = s.replace(/`([^`\n]+)`/g, (_m, code: string) =>
+    hold(`<code>${escHtml(code)}</code>`));
+
+  // 3) 转义普通文本中的 HTML 特殊字符
+  s = escHtml(s);
+
+  // 4) 链接 [text](https://...)
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) =>
+    `<a href="${url.replace(/"/g, "&quot;")}">${label}</a>`);
+
+  // 5) 标题行 (# ~ ######) → 加粗
+  s = s.replace(/^#{1,6}\s+(.+)$/gm, "<b>$1</b>");
+
+  // 6) 加粗 **text**（避免跨段落误伤）
+  s = s.replace(/\*\*([^*\n]+?)\*\*/g, "<b>$1</b>");
+
+  // 7) 列表前缀 - / * → •
+  s = s.replace(/^([ \t]*)[-*]\s+/gm, "$1• ");
+
+  // 8) 还原代码占位
+  s = s.replace(/\u0000TGSLOT(\d+)\u0000/g, (_m, n: string) => slots[Number(n)] ?? "");
+  return s;
+}
+
 export async function tgSend(env: Env, chatId: number | string, text: string): Promise<boolean> {
   // 长回复按行切成多条发，不再 clip 掉后半段（分析/计划类回答经常超过 3500 字）。
+  // 默认用 HTML 渲染 Markdown；仅当 TG 返回实体解析 400 时降级纯文本重发一次。
   // 429/5xx 退避重试 3 次（429 读 retry_after）；最终失败返回 false，让上层可重放。
   let allOk = true;
   for (const piece of splitForTg(text)) {
     let sent = false;
+    let useHtml = true;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const r = await tgApi(env, "sendMessage", { chat_id: chatId, text: piece }).catch(() => null);
+      const payload = useHtml
+        ? { chat_id: chatId, text: mdToTgHtml(piece), parse_mode: "HTML", disable_web_page_preview: true }
+        : { chat_id: chatId, text: piece, disable_web_page_preview: true };
+      const r = await tgApi(env, "sendMessage", payload).catch(() => null);
       if (r && r.ok) { sent = true; break; }
       if (!r) {
         await new Promise((x) => setTimeout(x, 800 * (attempt + 1)));
@@ -77,6 +127,10 @@ export async function tgSend(env: Env, chatId: number | string, text: string): P
       }
       const body = await r.text().catch(() => "");
       console.error(`[tgSend-fail chat=${chatId}]`, r.status, body.slice(0, 200));
+      if (r.status === 400 && useHtml && /can't parse entities|parse/i.test(body)) {
+        useHtml = false;
+        continue;
+      }
       if (r.status !== 429 && r.status < 500) break;
       let wait = 800 * (attempt + 1);
       try {
@@ -89,6 +143,22 @@ export async function tgSend(env: Env, chatId: number | string, text: string): P
     if (!sent) allOk = false;
   }
   return allOk;
+}
+
+/** 注册 Telegram 快捷命令菜单（幂等，由 TG DO 首次唤醒时调用）。 */
+export async function tgSetCommands(env: Env): Promise<boolean> {
+  if (!env.TG_BOT_TOKEN) return false;
+  const commands = [
+    { command: "profile", description: "查看当前跑者档案与教练备忘" },
+    { command: "status", description: "查看上下文水位与近7天用量" },
+    { command: "new", description: "清空当前对话（保留长期档案）" },
+    { command: "usage", description: "查看模型调用与 token 统计" },
+    { command: "backup", description: "备份当前对话到私有仓" },
+    { command: "model", description: "查看或切换模型与网关" },
+    { command: "help", description: "使用指南与指令速查" },
+  ];
+  const r = await tgApi(env, "setMyCommands", { commands }).catch(() => null);
+  return !!(r && r.ok);
 }
 
 /** 「正在输入」指示（Telegram 侧有效约 5 秒）：长 turn 每步刷新一次，别让用户以为死了。 */

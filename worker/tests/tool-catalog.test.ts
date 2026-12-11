@@ -28,12 +28,16 @@ function toolNames(): string[] {
   return out;
 }
 
-test("每个注册的工具都在规则里点名（不许有黑盒工具）", () => {
+test("精简后的核心工具注册完整，且规则包含场景协议、示例与记忆落盘触发", () => {
   const tools = toolNames();
   assert.ok(tools.length >= 24 && tools.length <= 28, `工具数量异常：${tools.length}`);
   const rules = rulesText();
-  const missing = tools.filter((t) => !rules.includes(t));
-  assert.deepEqual(missing, [], `规则里没提到的工具：${missing.join(", ")}`);
+  assert.match(rules, /【场景协议】/, "缺少场景分流协议");
+  assert.match(rules, /【回答示例】/, "缺少正反回答示例");
+  assert.match(rules, /【记忆落盘（set_context）】/, "缺少 set_context 明确触发条件");
+  for (const keyTool of ["query_workouts", "plan_save", "refresh_data"]) {
+    assert.ok(rules.includes(keyTool), `核心编排工具 ${keyTool} 应在规则里说明`);
+  }
 });
 
 test("规则块不能被 maxTokens 截断", () => {
@@ -49,9 +53,9 @@ test("计划只走 plan_save，已移除冗余的 write_plan", () => {
   assert.equal(tools.includes("write_plan"), false, "write_plan 应当已移除");
 });
 
-test("目标只能来自用户：规则里不许写死个人赛事", () => {
+test("目标只能来自用户：规则里不许写死个人赛事或具体伤病", () => {
   const rules = rulesText();
-  assert.doesNotMatch(rules, /半马|11-15|2026-11-15|右膝/, "规则里写死了个人情况（模型会当成用户设定过的目标）");
+  assert.doesNotMatch(rules, /半马|11-15|2026-11-15|右膝|右腰/, "规则里写死了个人情况（模型会当成用户设定过的目标）");
   assert.match(rules, /目标是他的，不是你的/, "没写「目标只能来自用户」这条底线");
   assert.match(rules, /user_profile 里他确认过的条目/, "没说明目标只能来自画像/亲口说过的话");
 });

@@ -11,7 +11,7 @@ import { PAUSED_REPLY, isPaused } from "./pause";
 import { sseText } from "./gateway";
 import { UA_BROWSER } from "./photo";
 import { ghHealth } from "./github";
-import { clip, messageText, splitForTg, tgSend } from "./notify";
+import { clip, messageText, splitForTg, tgSend, tgTyping } from "./notify";
 import { loadCfg } from "./modelcfg";
 import type { Env } from "./env";
 
@@ -181,7 +181,17 @@ export default {
           + "发图记账：运动截图直接发（文件方式最清晰），自动识别入库\n"
           + "改数：跟我说哪条改成多少，我先出预览，你说确认才写\n"
           + "补录：如“昨天跑了5km帮我记上”；删除同理，先预览后执行\n"
-          + "指令：/status 上下文水位 · /new 另起话题 · /model 换模型或网关 · /usage 用量统计 · /backup 备份对话");
+          + "指令：/profile 查看记忆档案 · /status 上下文水位 · /new 另起话题 · /model 换模型或网关 · /usage 用量统计 · /backup 备份对话");
+        return new Response("ok");
+      }
+      if (/^\/profile(@\w+)?(\s|$)/.test(text) || text === "档案" || text === "画像") {
+        try {
+          const agent = (await getAgentByName(env.SportDbAgent, `tg-${chatId}`)) as unknown as SportDbAgent;
+          const out = await agent.profileSummary();
+          for (const piece of splitForTg(out)) await tgSend(env, chatId, piece);
+        } catch (e) {
+          await tgSend(env, chatId, `档案读取失败（${(e as Error).message}）。`);
+        }
         return new Response("ok");
       }
       // /model：运行时切换模型与网关，全部在对话框里完成（含切换前体检）
@@ -265,6 +275,7 @@ export default {
             await submitTurn(env, `tg-${chatId}`, "tg", String(chatId), text,
               `tg-${update.update_id ?? `${chatId}-${mid}`}`,
               { dataUrl: saved.dataUrl, url: saved.imgUrl, mediaType: saved.mediaType });
+            await tgTyping(env, chatId);
           } catch (e) {
             // 图已存好，只是这一轮没跑起来（多半是网关抖动）：
             // 记进 review，后台会自动重新提交给模型读，用户不用重发。
@@ -290,6 +301,7 @@ export default {
         // 异步提交：长 turn 跑完由 onChatResponse 推回 TG，webhook 立刻 200。
         await submitTurn(env, `tg-${chatId}`, "tg", String(chatId), text,
           `tg-${update.update_id ?? `${chatId}-${msg.message_id ?? Date.now()}`}`);
+        await tgTyping(env, chatId);
       } catch (e) {
         await tgSend(env, chatId, `抱歉，刚才处理失败（${(e as Error).message}），请稍后重试。`);
       }

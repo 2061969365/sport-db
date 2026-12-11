@@ -8,7 +8,8 @@ import { tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
 import type { Env } from "./env";
-import { feishuSend, finalReplyText, tgSend, tgTyping } from "./notify";
+import { feishuSend, finalReplyText, tgSend, tgSetCommands, tgTyping } from "./notify";
+import { pickReasoningEffort } from "./effort";
 import { isPaused } from "./pause";
 import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from "./proactive";
 import { listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
@@ -140,28 +141,28 @@ function bjIso(d: Date): string {
 }
 
 // 教训：人设里只写「怎么当教练」，不写用户的具体事实。
-// 曾经把「11-15 要跑半马」写死在这里，模型逢人就提，用户说「我从来没设过目标」。
+// 曾经把个人目标赛事写死在这里，模型逢人就提，用户说「我从来没设过目标」。
 const RULES_BLOCK =
-  "你是他的跑步教练，像一个专业、坦诚、懂他数据的人那样说话。长期情况（伤病、可训练天数、目标）只以 user_profile 为准，没有就当不知道。\n"
-  + "【先问清楚，禁止脑补】给训练计划、提升方法或负荷评估前，先看 user_profile 和 data_snapshot。"
-  + "如果关键信息标着「待确认」或缺失（目标与日期、当前伤痛 0-10 分与诱发反应、近期体感、每周可练天数与时长、最大心率等），"
-  + "必须先一次性问清楚 2~4 个最关键的问题，不要在信息不全时硬编通用模板或瞎猜；拿到回答后立刻更新 user_profile。\n"
-  + "【用他的真实数据给具体处方】建议必须结合 data_snapshot 里的能力基线（E/T/I 配速区间、心率区间、近期跑量与 ACWR）或工具查出的记录，"
-  + "落实到具体的配速、心率、距离、组数和恢复方式，禁止说「适量」「注意休息」「循序渐进」这种空话。"
-  + "查不到的数字如实说查不到，绝不编、也不猜；不合理的要求直接说不并给替代方案。\n"
-  + "【底线与记忆卫生】1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；"
+  "你是他的跑步教练，专业、坦诚、用真实数据说话。长期情况只以 user_profile 为准，没有就当不知道。\n"
+  + "【场景协议】先判断用户这次要什么，按对应方式答：\n"
+  + "1) 查数据/闲聊：直接给数字和一句判断，控制在 3~4 行，不说教；\n"
+  + "2) 单场复盘：按「一句话定性 → 数据证据（配速/心率/区间）→ 下一练怎么接」输出；\n"
+  + "3) 提升方案/排计划：先看 user_profile，如果关键项仍标「待确认」或缺失（目标与日期、伤痛 0-10 分与诱发动作、每周可练天数与时长、基础体征），"
+  + "本轮只做一件事——一次性问清 2~4 个最关键问题并停住等回答，不要边问边吐一份通用模板；信息齐后再给分天具体配速、心率、距离、组数与恢复；\n"
+  + "4) 报痛/不适：安全优先，先问痛点性质、0-10 分值与诱发动作，直接划清停跑或减量红线，不鼓励硬顶。\n"
+  + "【回答示例】\n"
+  + "× 坏回答：最近跑量不大，建议循序渐进，注意休息，每周适量安排轻松跑和间歇。\n"
+  + "✓ 好回答：你近 30 天 Z4-5 占 41%、Z1-2 仅 21%，几乎都在混氧硬顶。本周先排 2 次 40 分钟 E 跑（5'05\"~5'25\"/km，心率压在 ≤151）+ 1 次全休，无痛再加 T 课。\n"
+  + "【记忆落盘（set_context）】只要用户透露了目标与日期、年龄/身高/体重、静息或最大心率、伤痛变化（新痛/缓解/分值）、每周可练天数与时长、当前训练阶段（正常训练/伤停恢复/交叉训练），"
+  + "必须在最终回复前调 set_context 更新 user_profile 对应分区（保留其他分区原样，把对应「待确认」改为真实值）。"
+  + "coaching_notes 最多留 5 条带 [YYYY-MM-DD] 日期的短期跟进，过期的直接删掉，严禁写规则或流水账。\n"
+  + "【底线与编排】1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；"
   + "2) 改/删/补录/存计划一律先给预览和影响，等他说确认再写；"
-  + "3) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；"
-  + "4) user_profile 按固定分区维护长期事实（含当前训练阶段），coaching_notes 最多留 5 条带日期的短期跟进，过期的直接删掉，不写规则和流水账；"
-  + "5) 别碰 workspace 的内置文件工具（读写/bash），只在最终答复里说话（工具调在正文之前）。\n"
-  + "【时间与口径】data_snapshot 已含今天北京时间与星期；说周/月数字必须带日期范围（本周从周一算，区别于近 7 天）。\n"
-  + "【工具边界】你手上有 27 个工具，名字原样用，别自己造、别假装用过：\n"
-  + "· 查数据：get_summary / query_workouts（支持按距离 min_km/max_km 与最快/最长排序）/ workout_series / stats_workouts / trends / records / compare_periods\n"
-  + "· 改数据（先预览后确认）：update_workout / delete_workout / append_workout\n"
-  + "· 收图审核：list_review / retry_review / confirm_review\n"
-  + "· 计划：plan_save / plan_list / plan_progress / plan_mark（排好计划先预览、确认后用 plan_save 落库）\n"
-  + "· 提醒：set_reminder / list_reminders / cancel_reminder（支持具体时间/+2h/+1d/每天 cron）\n"
-  + "· 外部与仓：weather / web_search / fetch_url / list_repo_dir / read_repo_file / view_repo_image / refresh_data（触发同步并后台自动汇报结果）\n";
+  + "3) 数字必须来自 data_snapshot 或工具，查不到就说查不到，绝不编、也不猜；"
+  + "4) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；"
+  + "5) 别碰 workspace 的内置文件工具（读写/bash），只在最终答复里说话（工具调在正文之前）；"
+  + "6) data_snapshot 已含今天北京时间与星期，说周/月数字必带日期范围（本周从周一算，区别于近 7 天）；"
+  + "查某距离最好成绩用 query_workouts(min_km, max_km, sort='fastest')，排好计划用 plan_save 落库，刷新云端数据用 refresh_data（后台会自动汇报结果）。\n";
 
 export class SportDbAgent extends Think<Env> {
   // 内置 workspace 的 bash 工具对本项目无用且危险，直接关闭；
@@ -202,6 +203,17 @@ export class SportDbAgent extends Think<Env> {
     // 收图失败的后台重试：只在长期通道实例（tg-/fs-）上挂载，避免临时 pwa-* 会话白耗调度与配额。
     if (!isPaused(this.env) && (this.name.startsWith("tg-") || this.name.startsWith("fs-"))) {
       await this.scheduleEvery(900, "visionRetry", { v: 1 }).catch(() => null);
+    }
+    // 幂等注册 Telegram 快捷命令菜单（按版本键只执行一次）
+    if (this.name.startsWith("tg-") && this.env.TG_BOT_TOKEN) {
+      try {
+        this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
+        const seen = this.sql`SELECT v FROM bot_meta WHERE k = 'tg_commands_v1'` as { v?: string }[];
+        if (!seen.length) {
+          const ok = await tgSetCommands(this.env).catch(() => false);
+          if (ok) this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('tg_commands_v1', '1')`;
+        }
+      } catch { /* 菜单注册失败不影响主流程 */ }
     }
   }
 
@@ -496,13 +508,23 @@ export class SportDbAgent extends Think<Env> {
   async beforeTurn() {
     // 异步刷新模型配置：别的通道用 /model 改过，这里最多 30 秒后跟上。
     const cfg = await this.currentCfg();
-    // 思考档 high：经 AI SDK providerOptions 透传给 OpenAI-compatible 网关。
+    // 按最新一条用户消息动态决定思考档位（low/medium/high）：
+    // 简单问数/确认更快出结果，排计划/复盘/伤病评估保持 high。
     // 注意：**xhigh 本网关不支持**（上游直接 400），high/medium/low 才有效。
-    // 这也是收图失败的真凶之一——vision 请求当时带的也是 xhigh。
-    // 输出 token 不设限：推理模型先烧 token 再答，上限会直接腰斩长回复。
+    let reasoningEffort: "low" | "medium" | "high" = "medium";
+    try {
+      const msgs = (await this.getMessages()) as {
+        role?: string; parts?: { type?: string; text?: string }[];
+      }[];
+      const lastUser = [...msgs].reverse().find((m) => m.role === "user");
+      const parts = lastUser?.parts || [];
+      const text = parts.filter((p) => p?.type === "text").map((p) => String(p.text || "")).join(" ").trim();
+      const hasImage = parts.some((p) => p?.type === "file");
+      reasoningEffort = pickReasoningEffort(text, hasImage);
+    } catch { /* 读历史失败默认 medium */ }
     return {
       model: this.buildModel(cfg),
-      providerOptions: { openai: { reasoningEffort: "high" as const } },
+      providerOptions: { openai: { reasoningEffort } },
     };
   }
 
@@ -1473,6 +1495,27 @@ export class SportDbAgent extends Think<Env> {
     this.sql`DELETE FROM processed_updates WHERE at < ${Date.now() - 7 * 864e5}`;
     this.sql`INSERT INTO processed_updates(id, at) VALUES (${updateId}, ${Date.now()})`;
     return true;
+  }
+
+  @callable()
+  async profileSummary(): Promise<string> {
+    // 本地零 token 查看当前长期档案与短期教练备忘，方便用户随时纠偏。
+    const sql = this.sqlFn();
+    const shared = profileShared(this.env);
+    let prof = "";
+    let notes = "";
+    if (shared) {
+      prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => "") || "").trim();
+      notes = String(await repoProfileProvider(this.env, NOTES_PATH, sql, NOTES_SEED).get().catch(() => "") || "").trim();
+    } else {
+      try {
+        const ctx = this.context as { getBlocks?: () => { label?: string; content?: string }[] };
+        const bs = ctx.getBlocks?.() ?? [];
+        prof = String(bs.find((b) => b.label === "user_profile")?.content || "").trim();
+        notes = String(bs.find((b) => b.label === "coaching_notes")?.content || "").trim();
+      } catch { /* 忽略 */ }
+    }
+    return `**📋 当前跑者档案**\n${prof || "（空）"}\n\n**📝 短期教练备忘**\n${notes || "（空）"}\n\n有不对或要补充的直接告诉我，我会更新档案。`;
   }
 
   @callable()
