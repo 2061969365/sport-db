@@ -3,7 +3,7 @@
 // 不调模型、不花 token，模板化输出数字，避免自动消息里出现幻觉。
 // 注：这里用显式 .ts 后缀，好让 node --test 直接跑测试（tsconfig 已开 allowImportingTsExtensions）。
 import { RUN_TYPES, num, type Row } from "./github.ts";
-import { buildAbilityBaseline, computeLoad, mergeSessions, zoneSummary } from "./coachload.ts";
+import { buildAbilityBaseline, computeLoad, estimateMaxHr, mergeSessions, recentWeeklyKm, sessionIntensityTag, zoneSummary } from "./coachload.ts";
 
 export interface Signal {
   /** 去重键：同一天同一信号不重复推 */
@@ -139,6 +139,11 @@ export function buildSnapshot(
   if (lastWeek.runs || lastWeek.km) out.push(line(`上周（${prevMon}~${sun}）`, lastWeek));
   out.push(line(`近 7 天（${shift(today, -6)}~${today}）`, l7));
   out.push(line(`近 30 天（${shift(today, -29)}~${today}）`, l30));
+  const wk4 = recentWeeklyKm(dated, 4, now);
+  if (wk4.some((w) => w.km > 0)) {
+    out.push("近 4 周跑量：" + wk4.map((w, idx) =>
+      `${idx === wk4.length - 1 ? "本周" : `${w.weekStart.slice(5)}周`} ${w.km}km`).join(" → "));
+  }
 
   // 身体状态：设备日报（睡眠/静息心率），有就报，没有就不提
   const body: string[] = [];
@@ -183,6 +188,7 @@ export function buildSnapshot(
     for (const line of extra.wellness.slice(0, 5)) out.push(line);
   }
 
+  const maxHr = estimateMaxHr(dated, now);
   const merged = mergeSessions(sorted);
   const last = merged.slice(-5).reverse();
   out.push("最近 5 次：");
@@ -193,9 +199,11 @@ export function buildSnapshot(
     const speedOrPace = km > 0 && dur > 0
       ? (isRide ? ` ${(km / (dur / 3600)).toFixed(1)}km/h` : ` ${fmtPace(dur / km)}/km`)
       : "";
+    const tag = sessionIntensityTag(r, maxHr);
     out.push(`- ${r.date} ${r.type} ${km.toFixed(2)}km${dur ? ` ${Math.round(dur / 60)}分钟` : ""}`
       + speedOrPace
-      + `${num(r.avg_hr) ? ` HR${Math.round(num(r.avg_hr))}` : ""}`);
+      + `${num(r.avg_hr) ? ` HR${Math.round(num(r.avg_hr))}` : ""}`
+      + `${tag ? ` ${tag}` : ""}`);
   }
 
   // 数据质量：碎片（<0.5km 的跑步）与同日同距离疑似重复

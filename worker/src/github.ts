@@ -1448,6 +1448,15 @@ export async function toolLogWellness(
     const cur = await ghGetFile(env, WELLNESS_PATH).catch(() => null);
     const eol = cur?.text?.includes("\r\n") ? "\r\n" : "\n";
     const rows = cur?.text ? parseCSV(cur.text) : [];
+    const last = rows[rows.length - 1];
+    // 防重复写：同日最后一条内容一致或 10 分钟内同日同备注就不重复追加
+    const dup = last && last.date === date && (
+      (last.rpe === rpe && last.pain === pain && last.pain_area === painArea && last.note === note)
+      || (Date.now() - Number(last.updated_at || 0) < 600_000 && last.note === note && last.pain === pain)
+    );
+    if (dup) {
+      return `今天（${date}）已记过相同体感，未重复写入。`;
+    }
     rows.push(entry);
     const next = stringifyCSV(WELLNESS_COLS, rows, eol);
     try {

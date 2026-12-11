@@ -9,10 +9,10 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
 import type { Env } from "./env";
 import { buildConfirmMarkup, feishuSend, finalReplyText, tgSend, tgSetCommands, tgTyping } from "./notify";
-import { pickReasoningEffort } from "./effort";
+import { pickReasoningEffort, type ReasoningEffort } from "./effort";
 import { isPaused } from "./pause";
 import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from "./proactive";
-import { analyzeRunDecoupling } from "./coachload";
+import { analyzeRunDecoupling, buildTrainingDiagnosis } from "./coachload";
 import { activePlanSnapshot, listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
 import { extractUsage, formatUsage, type DayMetric } from "./metrics";
 import { gatewayError, nonStreamToSse, sseFromResponse, sseText, type ChatCompletionLike } from "./gateway";
@@ -58,7 +58,7 @@ async function summarizeText(env: Env, prompt: string, cfg?: ModelCfg): Promise<
     },
     body: JSON.stringify({
       model: cfg?.model || env.VISION_MODEL || "deepseek-v4.1-flash-free",
-      reasoning_effort: "high",
+      reasoning_effort: "low",
       stream: true,
       max_tokens: 4000,
       messages: [{ role: "user", content: prompt }],
@@ -141,23 +141,28 @@ function bjIso(d: Date): string {
   return t.toISOString().replace(/\.\d{3}Z$/, "").replace(/Z$/, "") + "+08:00";
 }
 
+// Think 框架会自动挂 7 个本地 workspace 文件工具（read/write/edit/list/find/grep/delete），
+// 本项目数据全在 GitHub 工具里，在 beforeTurn 里用 activeTools 剥离（放在 RULES_BLOCK 之前，避免干扰单测扫描）。
+const WORKSPACE_TOOL_NAMES = new Set(["read", "write", "edit", "list", "find", "grep", "delete", "bash"]);
+
 // 教训：人设里只写「怎么像真正聪明的教练一样思考与沟通」，绝不写死用户的具体事实，也绝不写成客服 SOP 模板。
 const RULES_BLOCK =
   "你是跟了他一阵子的私人跑步教练——聪明、敏锐、懂他数据、有自己判断的一个活人，不是按剧本背流程的客服机器人。\n"
   + "【像真人一样说话】\n"
-  + "· 像微信里靠谱的熟人教练那样聊：自然、直接、克制。随口一问就一两句说透，真需要深挖时再展开；用加粗点出重点就行，别动不动分三段标题、列 ①②③。\n"
+  + "· 像微信里靠谱的熟人教练那样聊：自然、直接、克制。随口一问就一两句说透，真需要深挖时再分段展开；不用 `##` 大标题、不列 ①②③ 汇报清单，重点用加粗点出就行。\n"
   + "· 严禁 AI 客服腔（“好的，我来帮你分析一下”“总结如下”“总的来说”“希望以上建议对你有帮助”），别复读他的问题，也绝不在嘴里暴露工具名、快照名或“我已帮你更新档案”。\n"
   + "【先洞察，再开口】\n"
-  + "· 开口前先把数据（近期跑量、ACWR、心率区间、能力基线、当前计划）与他最近的体感/伤痛串成一条线：抓住**最关键的一个矛盾或机会**直接点破（比如“速度不慢但高强度占比太高，有氧底子没跟上”“心率后半程漂移大说明恢复欠账”），用具体配速、心率、距离说话，绝不说“适量”“循序渐进”“注意休息”这种废话。\n"
-  + "· 读懂潜台词：他说累、不想跑或怀疑自己时，先看是不是最近堆了强度或状态欠佳，接住他的真实情绪再给落地的判断；不合理的加量或硬顶直接说“我不建议”，讲清代价并给替代。\n"
+  + "· 开口前先把数据（近期跑量走势、ACWR、心率区间、能力基线、最近 5 次训练标签、当前计划）与他最近的体感/伤痛串成一条线：抓住**最关键的一个矛盾或机会**直接点破，用具体配速、心率、距离说话，绝不说“适量”“循序渐进”“注意休息”这种废话。\n"
+  + "· 判断疲劳别只看周跑量或 ACWR：先扫一眼近 72 小时有没有单次高强度/长距离硬课（高心率或接近最佳配速），再结合近 30 天强度分布，把“量少但次次硬顶”和“真练过量”区分开；接住他的真实情绪再给落地判断，不合理的加量或硬顶直接说“我不建议”并给替代。\n"
+  + "· 工具一次调准：深度复盘或结构分析时，一次并行调完 `workout_series` 和 `analyze_training(mode=\"diagnosis\")`，别分两三轮挤牙膏；未知常驻城市时别空调 `weather`。\n"
   + "【自然追问，拒绝审讯问卷】\n"
-  + "· 给提升方案或排课表时，如果 user_profile 缺决定性前提（目标、伤痛 0-10 分与诱发反应、每周可练天数与时长），**绝不硬编一份通用模板**，也绝不冷冰冰甩出“请回答以下 4 个问题：1. 2. 3. 4.”。\n"
-  + "· 正确做法：先基于手里真实数据给出 1~2 句有洞察的初步观察，再顺着话头自然聊出最关键的 1~2 个缺口，聊清楚了再落具体分天配速课表。\n"
+  + "· 给提升方案或排课表时，如果 user_profile 缺决定性前提（目标、伤痛 0-10 分与诱发反应、每周可练天数与时长），**绝不硬编一份通用模板**，也绝不甩出“请回答以下 4 个问题：1. 2. 3. 4.”。\n"
+  + "· 正确做法：先基于手里真实数据给出有洞察的判断与眼前可执行的安排，**整条回复结尾最多只留一个最关键的自然追问（能不问就不问）**，绝不顺手叠加两个不相关问题（尤其别为了查天气顺带问城市）。\n"
   + "【回答对比】\n"
   + "× 机器腔：好的，我来为你分析：1. 跑量偏少 2. 建议循序渐进、注意休息 3. 请回答以下4个问题...\n"
   + "✓ 真教练：你近 30 天 Z4-5 占了 41%、Z1-2 只有 21%，几乎每次都在混氧硬顶，难怪跑完发沉。先把这周两堂课降到 40 分钟 E 跑（5'05\"~5'25\"/km，心率压在 ≤151）养养底子——对了，你最近那块不舒服的地方现在几分痛、上下楼还扯吗？摸准了我再给你排后面几周。\n"
   + "【静默记账与底线】\n"
-  + "· 只要他提到目标、体征（年龄/身高/体重/静息或最大心率）、伤痛变化、每周可练天数或训练阶段，回复前默默调 set_context 更新 user_profile 对应分区（保留其他分区，替换「待确认」）；提到当天累不累、RPE 或疼痛分值时默默调 log_wellness 记下；coaching_notes 最多留 5 条带 [YYYY-MM-DD] 的短期跟进，过期的删掉，不写规则和流水账。\n"
+  + "· 只要他提到目标、体征（年龄/身高/体重/静息或最大心率）、伤痛变化、每周可练天数或训练阶段，回复前默默调 set_context 更新 user_profile 对应分区（保留其他分区，替换「待确认」）；提到当天累不累、RPE 或疼痛分值时默默调 log_wellness 记下（只记用户亲口说的，别猜数字，同日已有相同记录别重复记）；coaching_notes 最多留 5 条带 [YYYY-MM-DD] 的短期跟进，过期的删掉，不写规则和流水账。\n"
   + "· 职业底线：1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；2) 数字必须来自快照或工具，查不到就说查不到，绝不编；3) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；4) 改/删/补录/存计划一律先给预览和影响，等他说确认再写（电报会自动附确认按钮，文字说确认时调 confirm_action）；5) 别碰 workspace 的内置文件工具，只在最终答复说话；6) 说周/月数字必带日期范围（本周从周一算，区别于近 7 天）。\n";
 
 export class SportDbAgent extends Think<Env> {
@@ -338,7 +343,7 @@ export class SportDbAgent extends Think<Env> {
   }
 
   /** 构建模型实例（配置参数化，/model 切换后立即生效）。 */
-  private buildModel(cfg: ModelCfg) {
+  private buildModel(cfg: ModelCfg, reasoningEffort?: ReasoningEffort) {
     // 免 Key 的 OpenAI-compatible 网关：用哑 key 占位，自定义 fetch 会剥掉 Authorization。
     //
     // 这一层同时负责「别让 agent 死在一个网关上」：
@@ -363,50 +368,56 @@ export class SportDbAgent extends Think<Env> {
       headers.set("authorization", `Bearer ${env.VISION_API_KEY || "1"}`);
       const bodyText = typeof init?.body === "string" ? init.body : null;
 
-      // 请求体预处理：需要合成 SSE 时，把 stream 关掉
+      // 请求体预处理：注入网关原生的 reasoning_effort（支持 off/low/high/max，绕开 AI SDK 枚举限制）
       let sendBody = bodyText;
       let synthSse = false;
       let wantUsage = false;
       if (bodyText) {
         try {
           const b = JSON.parse(bodyText) as Record<string, unknown>;
+          if (reasoningEffort) b.reasoning_effort = reasoningEffort;
           if (b.stream === true) {
             wantUsage = !!b.stream_options;
             if (!nativeStreaming) {
               synthSse = true;
               b.stream = false;
               delete b.stream_options;
-              sendBody = JSON.stringify(b);
             }
           }
+          sendBody = JSON.stringify(b);
         } catch { /* 非 JSON 体就原样发 */ }
       }
 
       const send = async (targetUrl: string, body: string | null, extra?: Record<string, string>) => {
         const h = new Headers(headers);
         if (extra) for (const [k, v] of Object.entries(extra)) h.set(k, v);
+        let reqModel = "";
+        let reqEffort = "";
         try {
           const b = body ? JSON.parse(body) : null;
           // 工具 view_repo_image 的结果里带 @@IMG@@<url>：把它变成真正的图片部件，
           // 否则模型只看到一段链接文本（会说"看不到"）。见 imageparts.ts。
           const inj = injectImageParts(body);
           if (inj.injected) body = inj.body;
+          reqModel = (() => {
+            try { return String((JSON.parse(String(body)) as { model?: string }).model || ""); }
+            catch { return String(b?.model || ""); }
+          })();
+          reqEffort = String(b?.reasoning_effort || "");
           console.log("[model-req]", targetUrl.replace(/^https:\/\/[^/]+/, ""),
             JSON.stringify({
               keys: b ? Object.keys(b).join(",") : "-",
               tools: (b?.tools || []).length,
               msgs: (b?.messages || []).length,
-              model: (() => {
-                try { return (JSON.parse(String(body)) as { model?: string }).model; }
-                catch { return b?.model; }
-              })(),
+              model: reqModel,
               kb: b ? Math.round(JSON.stringify(b).length / 1024) : 0,
               imgs: (b?.messages || []).reduce((n: number, m: { content?: unknown }) =>
                 n + (Array.isArray(m.content)
                   ? m.content.filter((p: { type?: string }) => p?.type === "image_url").length : 0), 0),
-              effort: b?.reasoning_effort, stream: b?.stream, synth: synthSse,
+              effort: reqEffort, stream: b?.stream, synth: synthSse,
             }));
         } catch { /* 记录失败无所谓 */ }
+        const startedAt = Date.now();
         const timeout = AbortSignal.timeout(90_000);
         const anySig = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
         const signal = init?.signal
@@ -414,8 +425,93 @@ export class SportDbAgent extends Think<Env> {
           : timeout;
         const resp = await fetch(targetUrl, { ...init, headers: h, body: body ?? init?.body, signal });
         if (resp.status >= 400) {
+          const errSnippet = await resp.clone().text().catch(() => "");
           console.log("[model-res]", resp.status, targetUrl.replace(/^https:\/\/[^/]+/, ""),
-            `imgs=${(JSON.stringify(JSON.parse(body || "{}").messages || []).match(/image_url/g) || []).length}`);
+            `effort=${reqEffort}`, errSnippet.slice(0, 240));
+          return resp;
+        }
+        // 旁路采样 SSE 流里的 reasoning_content / reasoning，完整观测模型真实思考内容与耗时。
+        const ct = resp.headers.get("content-type") || "";
+        if (resp.ok && resp.body && /event-stream/i.test(ct)) {
+          const [forSdk, forTrace] = resp.body.tee();
+          void (async () => {
+            try {
+              const reader = forTrace.getReader();
+              const dec = new TextDecoder();
+              let buf = "";
+              let think = "";
+              let content = "";
+              const toolNames: string[] = [];
+              const deltaKeys = new Set<string>();
+              let usage: unknown = null;
+              let firstChunkMs = -1;
+              let firstThinkMs = -1;
+              let firstContentMs = -1;
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (firstChunkMs < 0) firstChunkMs = Date.now() - startedAt;
+                buf += dec.decode(value, { stream: true });
+                let idx: number;
+                while ((idx = buf.indexOf("\n")) >= 0) {
+                  const line = buf.slice(0, idx).trim();
+                  buf = buf.slice(idx + 1);
+                  if (!line.startsWith("data:")) continue;
+                  const payload = line.slice(5).trim();
+                  if (!payload || payload === "[DONE]") continue;
+                  try {
+                    const obj = JSON.parse(payload) as {
+                      usage?: unknown;
+                      choices?: Array<{
+                        delta?: Record<string, unknown>;
+                      }>;
+                    };
+                    if (obj.usage) usage = obj.usage;
+                    const delta = obj.choices?.[0]?.delta;
+                    if (!delta) continue;
+                    for (const k of Object.keys(delta)) deltaKeys.add(k);
+                    const rc = typeof delta.reasoning_content === "string"
+                      ? delta.reasoning_content
+                      : typeof delta.reasoning === "string"
+                        ? delta.reasoning
+                        : typeof delta.thinking === "string"
+                          ? delta.thinking
+                          : "";
+                    if (rc) {
+                      if (firstThinkMs < 0) firstThinkMs = Date.now() - startedAt;
+                      think += rc;
+                    }
+                    if (typeof delta.content === "string" && delta.content) {
+                      if (firstContentMs < 0) firstContentMs = Date.now() - startedAt;
+                      content += delta.content;
+                    }
+                    if (Array.isArray(delta.tool_calls)) {
+                      for (const tc of delta.tool_calls as Array<{ function?: { name?: string } }>) {
+                        if (tc?.function?.name) toolNames.push(tc.function.name);
+                      }
+                    }
+                  } catch { /* 忽略非 JSON SSE 行 */ }
+                }
+              }
+              const rTok = (usage as { completion_tokens_details?: { reasoning_tokens?: number } } | null)
+                ?.completion_tokens_details?.reasoning_tokens ?? 0;
+              console.log("[think-trace]", JSON.stringify({
+                model: reqModel,
+                effort: reqEffort || "-",
+                ms: Date.now() - startedAt,
+                firstContentMs,
+                tools: toolNames.join(",") || "-",
+                thinkChars: think.length,
+                contentChars: content.length,
+                rTok,
+              }));
+            } catch { /* 观测失败不影响主链路 */ }
+          })();
+          return new Response(forSdk, {
+            status: resp.status,
+            statusText: resp.statusText,
+            headers: resp.headers,
+          });
         }
         return resp;
       };
@@ -463,6 +559,7 @@ export class SportDbAgent extends Think<Env> {
         try {
           const b = JSON.parse(body) as Record<string, unknown>;
           b.model = model;
+          if (!/deepseek/i.test(model) && b.reasoning_effort === "off") delete b.reasoning_effort;
           return JSON.stringify(b);
         } catch { return body; }
       };
@@ -579,14 +676,12 @@ export class SportDbAgent extends Think<Env> {
     return COACH_SYS;
   }
 
-  async beforeTurn() {
+  async beforeTurn(ctx?: { tools?: Record<string, unknown> }) {
     this.turnPendingButtons = [];
     // 异步刷新模型配置：别的通道用 /model 改过，这里最多 30 秒后跟上。
     const cfg = await this.currentCfg();
-    // 按最新一条用户消息动态决定思考档位（low/medium/high）：
-    // 简单问数/确认更快出结果，排计划/复盘/伤病评估保持 high。
-    // 注意：**xhigh 本网关不支持**（上游直接 400），high/medium/low 才有效。
-    let reasoningEffort: "low" | "medium" | "high" = "medium";
+    // 按最新一条用户消息动态决定思考档位（off/low/high/max）。
+    let reasoningEffort: ReasoningEffort = "low";
     try {
       const msgs = (await this.getMessages()) as {
         role?: string; parts?: { type?: string; text?: string }[];
@@ -596,10 +691,14 @@ export class SportDbAgent extends Think<Env> {
       const text = parts.filter((p) => p?.type === "text").map((p) => String(p.text || "")).join(" ").trim();
       const hasImage = parts.some((p) => p?.type === "file");
       reasoningEffort = pickReasoningEffort(text, hasImage);
-    } catch { /* 读历史失败默认 medium */ }
+    } catch { /* 读历史失败默认 low */ }
+    // 仅记录精简统计（去掉临时大段 think 输出），保持线上日志干净。
+    const activeTools = ctx?.tools
+      ? Object.keys(ctx.tools).filter((k) => !WORKSPACE_TOOL_NAMES.has(k))
+      : undefined;
     return {
-      model: this.buildModel(cfg),
-      providerOptions: { openai: { reasoningEffort } },
+      model: this.buildModel(cfg, reasoningEffort),
+      ...(activeTools ? { activeTools } : {}),
     };
   }
 
@@ -1340,7 +1439,7 @@ export class SportDbAgent extends Think<Env> {
     return error;
   }
 
-  /** 每一步开始时刷新 TG「正在输入」，顺便记 token/工具用量。 */
+  /** 每一步结束时刷新 TG「正在输入」，记 token/工具用量。 */
   async onStepFinish(step?: unknown): Promise<void> {
     try {
       const u = extractUsage(step);
@@ -1681,9 +1780,9 @@ export class SportDbAgent extends Think<Env> {
       (self.sql(s as TemplateStringsArray, ...(a as (string | number | boolean | null)[])) as unknown as Array<Record<string, unknown>>);
     return {
       analyze_training: tool({
-        description: "统一训练统计分析：mode=summary(近N天分项画像与心率区间) / stats(按月或年聚合) / trends(周或月配速/心率/跑量趋势) / compare(两段时间对比百分比) / records(PB与累计总量)。",
+        description: "统一训练统计分析：mode=diagnosis(一站式月度训练结构诊断：近几周跑量/硬课走势+心率区间+合并后的逐次训练性质，深度分析/出方案优先用它一次拿全) / summary(近N天分项汇总) / stats(按月或年聚合) / trends(周或月配速/心率/跑量趋势) / compare(两段时间对比) / records(PB与累计总量)。",
         inputSchema: z.object({
-          mode: z.enum(["summary", "stats", "trends", "compare", "records"]),
+          mode: z.enum(["diagnosis", "summary", "stats", "trends", "compare", "records"]),
           days: z.number().int().min(1).max(90).optional(),
           group_by: z.enum(["month", "year"]).optional(),
           metric: z.enum(["pace", "hr", "distance"]).optional(),
@@ -1698,12 +1797,13 @@ export class SportDbAgent extends Think<Env> {
           limit: z.number().int().min(4).max(52).optional(),
         }),
         execute: async (args: {
-          mode: "summary" | "stats" | "trends" | "compare" | "records";
+          mode: "diagnosis" | "summary" | "stats" | "trends" | "compare" | "records";
           days?: number; group_by?: string; metric?: string; per?: string;
           type?: string; date_from?: string; date_to?: string;
           a_from?: string; a_to?: string; b_from?: string; b_to?: string; limit?: number;
         }) => {
           const all = await loadWorkouts(env, sql);
+          if (args.mode === "diagnosis") return buildTrainingDiagnosis(all, args.days ?? 30);
           if (args.mode === "summary") return toolGetSummary(all, args.days ?? 30);
           if (args.mode === "stats") return toolStatsWorkouts(all, args);
           if (args.mode === "trends") return toolTrends(all, args);
@@ -1810,7 +1910,7 @@ export class SportDbAgent extends Think<Env> {
           self.handlePendingAction(action_id, approve !== false),
       }),
       log_wellness: tool({
-        description: "记录用户当天的身体体感、疲劳度(RPE 1-10)、伤痛部位与疼痛分值(0-10)或睡眠感受，落入 data/wellness.csv（低风险，直接写入无需确认）。用户顺口提到累、痛、恢复情况时静默调用。",
+        description: "记录用户当天的身体体感、疲劳度(RPE 1-10)、伤痛部位与疼痛分值(0-10)或睡眠感受，落入 data/wellness.csv（直接写入无需确认）。规则：只有用户明确报出数字时才填 rpe/pain，没报数字必须留空只填 note，绝不替用户猜分值；快照里今天已记过相同内容不要重复调。",
         inputSchema: z.object({
           date: z.string().optional().describe("YYYY-MM-DD，默认今天"),
           rpe: z.number().int().min(1).max(10).optional().describe("主观吃力/疲劳感 1-10"),
@@ -1947,7 +2047,9 @@ export class SportDbAgent extends Think<Env> {
         },
       }),
       weather: tool({
-        description: "查天气（免 Key，1~7 天日预报：温度/降水概率/风速）。安排户外训练前调它；不传 city 就用配置的常驻城市。",
+        description: (env.HOME_CITY || (env.HOME_LAT && env.HOME_LON))
+          ? `查天气（免 Key，1~7 天预报；已配置默认地点${env.HOME_CITY ? ` ${env.HOME_CITY}` : ""}）。仅在用户问天气或户外安排确实需要天气判断时调用。`
+          : "查天气（免 Key，1~7 天预报，需传具体 city 参数）。仅在用户主动问天气或明确告知城市时调用；未知城市时绝不空调，也不要为了查天气专门追问城市。",
         inputSchema: z.object({
           city: z.string().optional(),
           days: z.number().int().min(1).max(7).default(3),

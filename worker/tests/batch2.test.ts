@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { buildConfirmMarkup, tgSend } from "../src/notify.ts";
-import { analyzeRunDecoupling } from "../src/coachload.ts";
+import { analyzeRunDecoupling, buildTrainingDiagnosis, sessionIntensityTag } from "../src/coachload.ts";
 import { buildSnapshot } from "../src/proactive.ts";
 import { formatWellnessLines, loadWellness, toolLogWellness, type Row } from "../src/github.ts";
 import { installFetch, makeEnv, makeSql, makeStore } from "./helpers.ts";
@@ -70,20 +70,65 @@ test("toolLogWellness & loadWellness：写入 data/wellness.csv 并能读回格�
   assert.equal(list[0].pain_area, "右腰");
   const lines = formatWellnessLines(list);
   assert.match(lines[0], /2026-12-11 RPE 7\/10，右腰 1\/10，状态:偏累/);
+  // 同日完全相同体感自动去重，不重复写库
+  const dup = await toolLogWellness(env, {
+    date: "2026-12-11",
+    rpe: 7,
+    pain: 1,
+    pain_area: "右腰",
+    sleep_feel: "偏累",
+    note: "跑完轻微发紧，拉伸后缓解",
+  }, sql);
+  assert.match(dup, /已记过相同体感/);
+  const list2 = await loadWellness(env, sql, 3);
+  assert.equal(list2.length, 1);
 });
 
-test("buildSnapshot：正确注入当前活跃计划与近期体感", () => {
+test("buildTrainingDiagnosis & analyzeRunDecoupling：一站式月度诊断、起跑急冲与单次强度标签", () => {
+  const now = Date.parse("2026-12-12T12:00:00+08:00");
+  const rows = [
+    { id: "a", date: "2026-11-18", start_utc: "1794960000", type: "outdoor_running", distance_m: "10000", duration_s: "3000", avg_hr: "148", max_hr: "198" },
+    { id: "b", date: "2026-12-10", start_utc: "1796860800", type: "outdoor_running", distance_m: "10020", duration_s: "2515", avg_hr: "173", max_hr: "200" },
+  ];
+  assert.equal(sessionIntensityTag(rows[1], 200), "[高强度/阈值]");
+  assert.equal(sessionIntensityTag(rows[0], 200), "[轻松有氧]");
+  const diag = buildTrainingDiagnosis(rows, 30, now);
+  assert.match(diag, /训练结构诊断（近 30 天/);
+  assert.match(diag, /近几周跑量走势/);
+  assert.match(diag, /2026-12-10 10\.02km .* \[高强度\/阈值\]/);
+
+  const fastStart = [
+    { hr: 145 }, { hr: 168 }, { hr: 175 }, { hr: 172 },
+    { hr: 174 }, { hr: 176 }, { hr: 180 }, { hr: 185 },
+  ];
+  const dec = analyzeRunDecoupling({}, fastStart);
+  assert.match(dec, /起跑偏急/);
+  assert.match(dec, /后段峰值心率 185 bpm/);
+});
+
+test("buildSnapshot：正确注入近 4 周跑量走势、单次强度标签、当前活跃计划与近期体感", () => {
   const now = Date.parse("2026-12-11T12:00:00+08:00");
   const row = {
     id: "r1", date: "2026-12-10", type: "outdoor_running",
-    distance_m: "5000", duration_s: "1500", avg_hr: "155", _year: "2026",
+    distance_m: "10000", duration_s: "2520", avg_hr: "173", max_hr: "200", _year: "2026",
   } as unknown as Row;
   const snap = buildSnapshot([row], now, undefined, {
     activePlan: "「冬季有氧打底」(base-2026-12) 完成率 50%（2/4）；接下来：2026-12-12 8km E",
     wellness: ["- 2026-12-11 RPE 6/10，右腰 0/10"],
   });
+  assert.match(snap, /近 4 周跑量：.*本周 10km/);
+  assert.match(snap, /HR173 \[高强度\/阈值\]/);
   assert.match(snap, /当前计划：「冬季有氧打底」/);
   assert.match(snap, /近期体感：\n- 2026-12-11 RPE 6\/10，右腰 0\/10/);
+});
+
+test("sport-agent.ts：剥离 Think 内置 workspace 文件工具并接入 diagnosis 模式与无城市天气守卫", () => {
+  const agentSrc = readFileSync(new URL("../src/sport-agent.ts", import.meta.url), "utf8");
+  assert.match(agentSrc, /WORKSPACE_TOOL_NAMES/);
+  assert.match(agentSrc, /activeTools/);
+  assert.match(agentSrc, /mode === "diagnosis"/);
+  assert.match(agentSrc, /未知城市时绝不空调/);
+  assert.doesNotMatch(agentSrc, /pwa-bench-/);
 });
 
 test("server.ts & sport-agent.ts：已接入 callback_query 与 handlePendingAction", () => {

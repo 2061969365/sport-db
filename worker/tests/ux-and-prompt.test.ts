@@ -47,13 +47,16 @@ test("tgSend：默认带 HTML parse_mode；实体解析 400 自动降级纯文�
   }
 });
 
-test("pickReasoningEffort：纯短口令用 low，常规提问/带图用 medium，教练分析/计划/伤病用 high", () => {
-  assert.equal(pickReasoningEffort("确认"), "low");
-  assert.equal(pickReasoningEffort("刷新一下数据"), "low");
-  assert.equal(pickReasoningEffort("谢谢"), "low");
-  assert.equal(pickReasoningEffort("本周跑了多少"), "medium");
-  assert.equal(pickReasoningEffort("这是一张截图", true), "medium");
+test("pickReasoningEffort：机械口令与速查用 off，常规/带图用 low，教练分析/计划/伤病用 high（不自动开 max）", () => {
+  assert.equal(pickReasoningEffort("确认"), "off");
+  assert.equal(pickReasoningEffort("刷新一下数据"), "off");
+  assert.equal(pickReasoningEffort("谢谢"), "off");
+  assert.equal(pickReasoningEffort("本周跑了多少公里"), "off");
+  assert.equal(pickReasoningEffort("这周跑了几次"), "off");
+  assert.equal(pickReasoningEffort("查一下上周的明细"), "low");
+  assert.equal(pickReasoningEffort("这是一张截图", true), "low");
   assert.equal(pickReasoningEffort("明天怎么跑"), "high");
+  assert.equal(pickReasoningEffort("明天想出去跑一下，怎么安排比较合适？"), "high");
   assert.equal(pickReasoningEffort("我这样正常吗"), "high");
   assert.equal(pickReasoningEffort("帮我出个下周训练计划"), "high");
   assert.equal(pickReasoningEffort("跑完右腰有点隐隐作痛"), "high");

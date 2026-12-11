@@ -387,6 +387,19 @@ export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[
       bits.push(
         `前后半程心率：${Math.round(h1)} → ${Math.round(h2)} bpm（${sign}${Math.round(diff)} / ${sign}${diffPct.toFixed(1)}%）`,
       );
+      // 热身/起跑急冲检测：分钟级/秒级里看前 10%（或前 3 个点）是否直接顶到高心率
+      if (hrs.length >= 8) {
+        const earlySlice = hrs.slice(1, Math.min(4, hrs.length));
+        const earlyMax = Math.max(...earlySlice);
+        const peak = Math.max(...hrs);
+        const peakIdx = hrs.lastIndexOf(peak);
+        if (earlyMax >= 165 && earlyMax >= h1 - 2) {
+          bits.push(`起跑前段心率即达 ${Math.round(earlyMax)} bpm（起跑偏急/热身偏少）`);
+        }
+        if (peak >= 175 && peakIdx >= Math.floor(hrs.length * 0.7)) {
+          bits.push(`后段峰值心率 ${Math.round(peak)} bpm（第 ${peakIdx + 1}/${hrs.length} 段）`);
+        }
+      }
     }
     const cads = seriesRows.map((r) => num(r.cadence)).filter((n) => n > 0);
     if (cads.length >= 6) {
@@ -400,4 +413,114 @@ export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[
     }
   }
   return bits.join("；");
+}
+
+/** 推算近 12 个月跑步实测最高心率（过滤 >210 毛刺，缺失返回 0）。 */
+export function estimateMaxHr(rows: LoadRow[], now = Date.now()): number {
+  const runs = rows.filter((r) => RUN_TYPES.has(String(r.type ?? "")) && num(r.distance_m) > 0);
+  if (!runs.length) return 0;
+  const yearAgo = shift(bjToday(now), -365);
+  const pick = (pool: LoadRow[]) => {
+    let best = 0;
+    for (const r of pool) {
+      const hr = num(r.max_hr);
+      if (hr >= 120 && hr <= 210 && hr > best) best = Math.round(hr);
+    }
+    return best;
+  };
+  return pick(runs.filter((r) => String(r.date ?? "") >= yearAgo)) || pick(runs);
+}
+
+/** 单次跑步强度标签：帮助模型一眼识别近期硬课，避免只看 ACWR 漏掉 72h 内的高强度课。 */
+export function sessionIntensityTag(row: LoadRow, maxHr: number): string {
+  if (!RUN_TYPES.has(String(row.type ?? ""))) return "";
+  const hr = num(row.avg_hr);
+  const km = num(row.distance_m) / 1000;
+  if (hr <= 0 || maxHr <= 0) return "";
+  const ratio = hr / maxHr;
+  if (ratio >= 0.85 || (km >= 8 && ratio >= 0.82)) return "[高强度/阈值]";
+  if (ratio >= 0.78) return "[混氧/中等]";
+  return "[轻松有氧]";
+}
+
+/** 周一锚定（YYYY-MM-DD → 所在周一 YYYY-MM-DD）。 */
+function mondayOf(dateStr: string): string {
+  const t = new Date(`${dateStr}T00:00:00Z`).getTime();
+  const dow = (new Date(t).getUTCDay() + 6) % 7;
+  return new Date(t - dow * 864e5).toISOString().slice(0, 10);
+}
+
+/** 近 N 周（默认 4 周）跑步周跑量走势，供快照与月度诊断复用。 */
+export function recentWeeklyKm(
+  rows: LoadRow[], weeks = 4, now = Date.now(),
+): Array<{ weekStart: string; km: number; runs: number; avgHr: number; hardRuns: number }> {
+  const today = bjToday(now);
+  const thisMon = mondayOf(today);
+  const maxHr = estimateMaxHr(rows, now);
+  const mergedRuns = mergeSessions(rows.filter((r) => RUN_TYPES.has(String(r.type ?? ""))));
+  const out: Array<{ weekStart: string; km: number; runs: number; avgHr: number; hardRuns: number }> = [];
+  for (let i = weeks - 1; i >= 0; i--) {
+    const ws = shift(thisMon, -7 * i);
+    const we = i === 0 ? today : shift(ws, 6);
+    const list = mergedRuns.filter((r) => {
+      const d = bjDateOf(r);
+      return d >= ws && d <= we;
+    });
+    const km = list.reduce((a, r) => a + num(r.distance_m), 0) / 1000;
+    const hrs = list.map((r) => num(r.avg_hr)).filter((h) => h > 0);
+    const avgHr = hrs.length ? Math.round(hrs.reduce((a, b) => a + b, 0) / hrs.length) : 0;
+    const hardRuns = list.filter((r) => sessionIntensityTag(r, maxHr) === "[高强度/阈值]").length;
+    out.push({ weekStart: ws, km: Math.round(km * 10) / 10, runs: list.length, avgHr, hardRuns });
+  }
+  return out;
+}
+
+/**
+ * 一站式月度训练结构诊断（纯函数，供 analyze_training(mode="diagnosis") 一次拿全）：
+ * 整合窗口汇总 + Z1~Z5 区间分布 + 近 6 周周跑量/硬课趋势 + 合并后的逐次训练清单（带强度标签），
+ * 让模型复盘与出方案只需 1 轮并行工具调用，不再分 2~3 步挤牙膏。
+ */
+export function buildTrainingDiagnosis(rows: LoadRow[], days = 30, now = Date.now()): string {
+  const n = Math.max(7, Math.min(90, Math.trunc(days || 30)));
+  const today = bjToday(now);
+  const from = shift(today, -(n - 1));
+  const maxHr = estimateMaxHr(rows, now);
+  const winRows = rows.filter((r) => {
+    const d = bjDateOf(r);
+    return d >= from && d <= today;
+  });
+  const winRuns = winRows.filter((r) => RUN_TYPES.has(String(r.type ?? "")));
+  const merged = mergeSessions(winRuns);
+  const kmTotal = merged.reduce((a, r) => a + num(r.distance_m), 0) / 1000;
+  const durTotal = merged.reduce((a, r) => a + num(r.duration_s), 0);
+  const avgPace = kmTotal > 0 && durTotal > 0 ? `${fmtPaceSec(durTotal / kmTotal)}/km` : "—";
+  const hrs = merged.map((r) => num(r.avg_hr)).filter((h) => h > 0);
+  const avgHr = hrs.length ? Math.round(hrs.reduce((a, b) => a + b, 0) / hrs.length) : 0;
+  const zs = zoneSummary(winRows);
+  const load = computeLoad(rows, now);
+
+  const lines: string[] = [
+    `训练结构诊断（近 ${n} 天：${from} ~ ${today}）：`,
+    `- 跑步合计：${merged.length} 场（原始 ${winRuns.length} 条），${kmTotal.toFixed(1)}km，均配 ${avgPace}${avgHr ? `，均心率 ${avgHr}` : ""}`,
+    `- 负荷与区间：近7天 TRIMP ${Math.round(load.trimp7)} / ACWR ${load.acwr.toFixed(2)}${zs.totalMin > 0 ? `；Z1-2 ${zs.easyPct}%(${zs.z1 + zs.z2}分) / Z3 ${Math.round((zs.z3 / zs.totalMin) * 100)}%(${zs.z3}分) / Z4-5 ${zs.hardPct}%(${zs.z4 + zs.z5}分)` : ""}`,
+  ];
+
+  const weeks = recentWeeklyKm(rows, Math.min(8, Math.max(4, Math.ceil(n / 7) + 1)), now);
+  lines.push("- 近几周跑量走势（周一锚定）：" + weeks.map((w, idx) => {
+    const label = idx === weeks.length - 1 ? "本周" : `${w.weekStart.slice(5)}周`;
+    return `${label} ${w.km}km(${w.runs}次${w.hardRuns ? `/硬课${w.hardRuns}` : ""}${w.avgHr ? `/HR${w.avgHr}` : ""})`;
+  }).join(" → "));
+
+  if (merged.length) {
+    lines.push("- 合并后的逐次跑步（新→旧，最多 15 场）：");
+    for (const r of [...merged].reverse().slice(0, 15)) {
+      const km = num(r.distance_m) / 1000;
+      const dur = num(r.duration_s);
+      const pace = km > 0 && dur > 0 ? ` ${fmtPaceSec(dur / km)}/km` : "";
+      const hr = num(r.avg_hr) ? ` HR${Math.round(num(r.avg_hr))}` : "";
+      const tag = sessionIntensityTag(r, maxHr);
+      lines.push(`  · ${bjDateOf(r)} ${km.toFixed(2)}km${dur ? ` ${Math.round(dur / 60)}分` : ""}${pace}${hr}${tag ? ` ${tag}` : ""}`);
+    }
+  }
+  return lines.join("\n");
 }
