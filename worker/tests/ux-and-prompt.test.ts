@@ -47,15 +47,17 @@ test("tgSend：默认带 HTML parse_mode；实体解析 400 自动降级纯文�
   }
 });
 
-test("pickReasoningEffort：短问数/确认用 low，带图用 medium，计划/复盘/伤病用 high", () => {
+test("pickReasoningEffort：纯短口令用 low，常规提问/带图用 medium，教练分析/计划/伤病用 high", () => {
   assert.equal(pickReasoningEffort("确认"), "low");
   assert.equal(pickReasoningEffort("刷新一下数据"), "low");
-  assert.equal(pickReasoningEffort("本周跑了多少"), "low");
+  assert.equal(pickReasoningEffort("谢谢"), "low");
+  assert.equal(pickReasoningEffort("本周跑了多少"), "medium");
   assert.equal(pickReasoningEffort("这是一张截图", true), "medium");
+  assert.equal(pickReasoningEffort("明天怎么跑"), "high");
+  assert.equal(pickReasoningEffort("我这样正常吗"), "high");
   assert.equal(pickReasoningEffort("帮我出个下周训练计划"), "high");
   assert.equal(pickReasoningEffort("跑完右腰有点隐隐作痛"), "high");
   assert.equal(pickReasoningEffort("复盘一下昨天那场 5 公里"), "high");
-  assert.equal(pickReasoningEffort("我最近天气不错，想去公园随便逛逛顺便活动一下身体"), "medium");
 });
 
 test("server.ts 与 sport-agent.ts：已接入 /profile 命令、TG 菜单注册与即时 typing", () => {

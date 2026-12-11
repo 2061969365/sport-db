@@ -130,7 +130,10 @@ export async function writePlan(
     `bot: 计划 ${slug}（${plan.sessions.length} 次）via ${actor}`);
   try {
     // 注意：sql 只能以方法形式调用；可选链 + tag 是非法语法（踩过）
-    if (sql) sql`DELETE FROM profile_cache WHERE path = ${path}`;
+    if (sql) {
+      sql`DELETE FROM profile_cache WHERE path = ${path}`;
+      sql`DELETE FROM profile_cache WHERE path = ${ACTIVE_PLAN_CACHE_KEY}`;
+    }
   } catch { /* 忽略 */ }
   return `已保存计划「${plan.name}」（${path}，${plan.sessions.length} 次训练）。`;
 }
@@ -158,4 +161,58 @@ export async function listPlans(env: Env): Promise<string> {
       : `${slug}：（读取失败，文件可能损坏）`);
   }
   return out.join("\n");
+}
+
+const ACTIVE_PLAN_CACHE_KEY = "plans/.active_snapshot";
+const ACTIVE_PLAN_TTL_MS = 60_000;
+
+/** 为 data_snapshot 提供紧凑的当前活跃计划摘要（带 60s 缓存，无计划返回空串）。 */
+export async function activePlanSnapshot(
+  env: Env, sql: SqlTag | undefined, today: string,
+): Promise<string> {
+  if (sql) {
+    try {
+      sql`CREATE TABLE IF NOT EXISTS profile_cache (path TEXT PRIMARY KEY, text TEXT, sha TEXT, updated_at INTEGER)`;
+      const hit = sql`SELECT text, updated_at FROM profile_cache WHERE path = ${ACTIVE_PLAN_CACHE_KEY}` as
+        { text: string; updated_at: number }[];
+      if (hit.length && Date.now() - hit[0].updated_at < ACTIVE_PLAN_TTL_MS) {
+        return hit[0].text || "";
+      }
+    } catch { /* 缓存读失败继续拉 */ }
+  }
+  let summary = "";
+  try {
+    const listing = await listPlans(env);
+    const slugs = [...listing.matchAll(/^([a-z0-9][a-z0-9-]+)：/gm)].map((m) => m[1]);
+    if (slugs.length) {
+      // 优先取最后一个（通常最新日期命名）或有未完成课表的计划
+      let chosen: { slug: string; plan: Plan } | null = null;
+      for (const slug of slugs.slice(-3).reverse()) {
+        const p = await readPlan(env, slug);
+        if (!p) continue;
+        if (!chosen) chosen = { slug, plan: p };
+        const hasUpcoming = p.sessions.some((s) => s.status === "planned" && s.date >= today);
+        if (hasUpcoming) { chosen = { slug, plan: p }; break; }
+      }
+      if (chosen) {
+        const p = chosen.plan;
+        const train = p.sessions.filter((s) => s.type !== "rest");
+        const done = train.filter((s) => s.status === "done").length;
+        const pct = train.length ? Math.round((done / train.length) * 100) : 0;
+        const missed = p.sessions.filter((s) => s.status === "planned" && s.date < today && s.type !== "rest");
+        const next = p.sessions.filter((s) => s.status === "planned" && s.date >= today).slice(0, 3);
+        const bits = [`「${p.name}」(${chosen.slug}) 完成率 ${pct}%（${done}/${train.length}）`];
+        if (missed.length) bits.push(`未打卡 ${missed.length} 次（最近 ${missed[missed.length - 1].date} ${missed[missed.length - 1].target || missed[missed.length - 1].type}）`);
+        if (next.length) bits.push(`接下来：${next.map((s) => `${s.date} ${s.target || s.type}`).join("；")}`);
+        summary = bits.join("；");
+      }
+    }
+  } catch { /* 无计划或网络异常返回空 */ }
+  if (sql) {
+    try {
+      sql`CREATE TABLE IF NOT EXISTS profile_cache (path TEXT PRIMARY KEY, text TEXT, sha TEXT, updated_at INTEGER)`;
+      sql`INSERT OR REPLACE INTO profile_cache(path, text, sha, updated_at) VALUES (${ACTIVE_PLAN_CACHE_KEY}, ${summary}, '', ${Date.now()})`;
+    } catch { /* 忽略 */ }
+  }
+  return summary;
 }

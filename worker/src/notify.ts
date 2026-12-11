@@ -107,18 +107,52 @@ export function mdToTgHtml(md: string): string {
   return s;
 }
 
-export async function tgSend(env: Env, chatId: number | string, text: string): Promise<boolean> {
+export interface TgSendOptions {
+  replyMarkup?: Record<string, unknown>;
+}
+
+/** 生成写库确认内联按钮（每个待确认动作一行：[✅ 确认] [❌ 取消]）。 */
+export function buildConfirmMarkup(actions: Array<{ id: string; label?: string }>): Record<string, unknown> | undefined {
+  if (!actions.length) return undefined;
+  return {
+    inline_keyboard: actions.slice(-3).map((a) => {
+      const short = a.label ? ` ${a.label.slice(0, 14)}` : "";
+      return [
+        { text: `✅ 确认${short}`, callback_data: `act:ok:${a.id}` },
+        { text: "❌ 取消", callback_data: `act:no:${a.id}` },
+      ];
+    }),
+  };
+}
+
+export async function tgSend(
+  env: Env, chatId: number | string, text: string, opts?: TgSendOptions,
+): Promise<boolean> {
   // 长回复按行切成多条发，不再 clip 掉后半段（分析/计划类回答经常超过 3500 字）。
   // 默认用 HTML 渲染 Markdown；仅当 TG 返回实体解析 400 时降级纯文本重发一次。
   // 429/5xx 退避重试 3 次（429 读 retry_after）；最终失败返回 false，让上层可重放。
   let allOk = true;
-  for (const piece of splitForTg(text)) {
+  const pieces = splitForTg(text);
+  for (let idx = 0; idx < pieces.length; idx++) {
+    const piece = pieces[idx];
+    const markup = idx === pieces.length - 1 ? opts?.replyMarkup : undefined;
     let sent = false;
     let useHtml = true;
     for (let attempt = 0; attempt < 3; attempt++) {
       const payload = useHtml
-        ? { chat_id: chatId, text: mdToTgHtml(piece), parse_mode: "HTML", disable_web_page_preview: true }
-        : { chat_id: chatId, text: piece, disable_web_page_preview: true };
+        ? {
+          chat_id: chatId,
+          text: mdToTgHtml(piece),
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...(markup ? { reply_markup: markup } : {}),
+        }
+        : {
+          chat_id: chatId,
+          text: piece,
+          disable_web_page_preview: true,
+          ...(markup ? { reply_markup: markup } : {}),
+        };
       const r = await tgApi(env, "sendMessage", payload).catch(() => null);
       if (r && r.ok) { sent = true; break; }
       if (!r) {
@@ -143,6 +177,25 @@ export async function tgSend(env: Env, chatId: number | string, text: string): P
     if (!sent) allOk = false;
   }
   return allOk;
+}
+
+/** 回应 Telegram 按钮点击（消掉按钮加载圈）。 */
+export async function tgAnswerCallback(env: Env, callbackQueryId: string, text = ""): Promise<void> {
+  if (!callbackQueryId) return;
+  await tgApi(env, "answerCallbackQuery", {
+    callback_query_id: callbackQueryId,
+    ...(text ? { text: text.slice(0, 120) } : {}),
+  }).catch(() => null);
+}
+
+/** 清掉旧消息上的内联按钮，防止重复点击。 */
+export async function tgClearButtons(env: Env, chatId: number | string, messageId?: number): Promise<void> {
+  if (!messageId) return;
+  await tgApi(env, "editMessageReplyMarkup", {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: { inline_keyboard: [] },
+  }).catch(() => null);
 }
 
 /** 注册 Telegram 快捷命令菜单（幂等，由 TG DO 首次唤醒时调用）。 */

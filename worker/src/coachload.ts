@@ -349,3 +349,55 @@ export function buildAbilityBaseline(rows: LoadRow[], now = Date.now()): string 
   const head = parts.length ? `能力基线（按历史记录推算，仅供参考）：${parts.join("；")}` : "能力基线（按历史记录推算，仅供参考）：";
   return zones.length ? `${head}\n参考训练区间：${zones.join("；")}` : head;
 }
+
+export interface SeriesPoint {
+  hr?: string | number;
+  cadence?: string | number;
+}
+
+/**
+ * 单场训练解耦与区间诊断（纯函数）：
+ * - 从 workout.value_json 汇总本场 Z1-2 / Z3 / Z4-5 分钟与占比；
+ * - 若传入分钟/秒级序列（>=6 个有效心率点），对比前半程与后半程心率漂移及步频变化。
+ */
+export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[]): string {
+  const bits: string[] = [];
+  const z = zoneMinutes(workout);
+  const total = z.z1 + z.z2 + z.z3 + z.z4 + z.z5;
+  if (total >= 1) {
+    const easy = z.z1 + z.z2;
+    const mid = z.z3;
+    const hard = z.z4 + z.z5;
+    const pct = (v: number) => Math.round((v / total) * 100);
+    bits.push(
+      `区间分布：Z1-2 ${pct(easy)}%(${Math.round(easy)}分) / Z3 ${pct(mid)}%(${Math.round(mid)}分) / Z4-5 ${pct(hard)}%(${Math.round(hard)}分)`,
+    );
+  }
+
+  if (Array.isArray(seriesRows) && seriesRows.length >= 6) {
+    const hrs = seriesRows.map((r) => num(r.hr)).filter((n) => n > 0);
+    if (hrs.length >= 6) {
+      const mid = Math.floor(hrs.length / 2);
+      const avg = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
+      const h1 = avg(hrs.slice(0, mid));
+      const h2 = avg(hrs.slice(mid));
+      const diff = h2 - h1;
+      const diffPct = h1 > 0 ? (diff / h1) * 100 : 0;
+      const sign = diff >= 0 ? "+" : "";
+      bits.push(
+        `前后半程心率：${Math.round(h1)} → ${Math.round(h2)} bpm（${sign}${Math.round(diff)} / ${sign}${diffPct.toFixed(1)}%）`,
+      );
+    }
+    const cads = seriesRows.map((r) => num(r.cadence)).filter((n) => n > 0);
+    if (cads.length >= 6) {
+      const mid = Math.floor(cads.length / 2);
+      const avg = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
+      const c1 = Math.round(avg(cads.slice(0, mid)));
+      const c2 = Math.round(avg(cads.slice(mid)));
+      if (Math.abs(c2 - c1) >= 2) {
+        bits.push(`步频：前半 ${c1} → 后半 ${c2} spm`);
+      }
+    }
+  }
+  return bits.join("；");
+}

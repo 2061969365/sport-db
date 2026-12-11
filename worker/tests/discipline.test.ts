@@ -13,9 +13,9 @@ test("底线还在：预览确认、不编数字、安全优先、工具边界",
   assert.match(SRC, /等他说确认再写/, "两阶段确认没了");
   assert.match(SRC, /绝不编/, "防幻觉约束没了");
   assert.match(SRC, /疼、晕、胸闷、夜间心悸永远压过任何训练计划/, "安全优先被删了");
-  assert.match(SRC, /【场景协议】/, "场景协议没了");
-  assert.match(SRC, /【回答示例】/, "正反示例没了");
-  assert.match(SRC, /一次性问清 2~4 个最关键问题并停住等回答/, "缺信息先问并停住等回答的规则没了");
+  assert.match(SRC, /【像真人一样说话】/, "自然口语人设没了");
+  assert.match(SRC, /【自然追问，拒绝审讯问卷】/, "拒绝问卷与缺信息不脑补规则没了");
+  assert.match(SRC, /绝不硬编一份通用模板/, "禁止硬编通用模板的规则没了");
   assert.match(SRC, /调 set_context 更新 user_profile/, "记忆落盘触发规则没了");
 });
 
@@ -28,15 +28,12 @@ test("铁律：失败必须如实说，不许把失败讲成没有数据", () =>
   assert.match(SRC, /绝不编|不许编造|不编数据|查不到就说查不到/, "防幻觉约束被删了");
 });
 
-test("工具集：精简后的 27 个核心工具都注册了（少一个说明改坏了）", () => {
+test("工具集：精简聚合后的 16 个核心工具都注册了（少一个说明改坏了）", () => {
   const names = [
-    "get_summary", "query_workouts", "workout_series", "stats_workouts", "trends", "records",
-    "compare_periods", "update_workout", "delete_workout",
-    "append_workout", "list_review", "confirm_review", "retry_review",
-    "weather", "web_search", "fetch_url",
-    "list_repo_dir", "read_repo_file", "view_repo_image", "refresh_data",
-    "set_reminder", "list_reminders", "cancel_reminder",
-    "plan_save", "plan_list", "plan_progress", "plan_mark",
+    "analyze_training", "query_workouts", "workout_series",
+    "update_workout", "delete_workout", "append_workout", "confirm_action",
+    "log_wellness", "manage_plan", "manage_reminder", "manage_review",
+    "refresh_data", "weather", "web_search", "fetch_url", "read_repo",
   ];
   for (const n of names) {
     assert.ok(new RegExp(`\\b${n}:\\s*tool\\(`).test(SRC), `工具 ${n} 没注册`);

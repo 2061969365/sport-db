@@ -11,7 +11,7 @@ import { PAUSED_REPLY, isPaused } from "./pause";
 import { sseText } from "./gateway";
 import { UA_BROWSER } from "./photo";
 import { ghHealth } from "./github";
-import { clip, messageText, splitForTg, tgSend, tgTyping } from "./notify";
+import { clip, messageText, splitForTg, tgAnswerCallback, tgClearButtons, tgSend, tgTyping } from "./notify";
 import { loadCfg } from "./modelcfg";
 import type { Env } from "./env";
 
@@ -143,6 +143,11 @@ export default {
       }
       let update: {
         update_id?: number;
+        callback_query?: {
+          id?: string;
+          data?: string;
+          message?: { message_id?: number; chat?: { id?: number } };
+        };
         message?: {
           message_id?: number; text?: string; caption?: string;
           photo?: { file_id?: string }[];
@@ -160,6 +165,32 @@ export default {
         update = await request.json();
       } catch {
         return new Response("bad update", { status: 400 });
+      }
+      // 内联按钮回调：零 token 直接执行待确认写入（或取消），绝不靠模型复述参数
+      const cb = update.callback_query;
+      if (cb?.id && cb.data) {
+        const cbChat = cb.message?.chat?.id;
+        const m = /^act:(ok|no):([A-Za-z0-9_-]{4,40})$/.exec(cb.data);
+        if (!cbChat || !m) {
+          await tgAnswerCallback(env, cb.id, "无效操作");
+          return new Response("ok");
+        }
+        try {
+          const agent = (await getAgentByName(env.SportDbAgent, `tg-${cbChat}`)) as unknown as SportDbAgent;
+          if (!(await agent.claimUpdate(`tg-cb-${cb.id}`))) {
+            await tgAnswerCallback(env, cb.id, "已处理过");
+            return new Response("ok-duplicate");
+          }
+          const approve = m[1] === "ok";
+          await tgAnswerCallback(env, cb.id, approve ? "正在执行..." : "已取消");
+          await tgClearButtons(env, cbChat, cb.message?.message_id);
+          const out = await agent.handlePendingAction(m[2], approve);
+          await tgSend(env, cbChat, out);
+        } catch (e) {
+          await tgAnswerCallback(env, cb.id, "处理失败");
+          await tgSend(env, cbChat, `⚠️ 按钮操作失败（${(e as Error).message}）。`);
+        }
+        return new Response("ok");
       }
       const msg = update.message || update.edited_message || {};
       const text = (msg.text || "").trim();

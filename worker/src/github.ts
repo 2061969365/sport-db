@@ -1,6 +1,7 @@
 // GitHub 即数据库：Contents API 读写 + CSV + 三工具的数据层。
 // 口径与旧 worker.js 一致：分项（跑步/骑行/步行…）、距离加权配速、CRLF 保留、sha 冲突重试。
 import type { Env } from "./env";
+import { analyzeRunDecoupling } from "./coachload.ts";
 
 export const RUN_TYPES = ["outdoor_running", "indoor_running", "outdoor_run_class"];
 
@@ -1296,7 +1297,9 @@ export async function toolWorkoutSeries(
       const hrs = rows.map((r) => Number(r.hr)).filter((n) => n > 0);
       const cads = rows.map((r) => Number(r.cadence)).filter((n) => n > 0);
       const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
+      const diag = analyzeRunDecoupling(w, rows);
       out.push(`${w.date} ${w.id}：${rows.length} 秒样本，均心率 ${avg(hrs)}，最高 ${hrs.length ? Math.max(...hrs) : 0}，均步频 ${avg(cads) || "无"} spm（每 ${step} 秒取一行）`);
+      if (diag) out.push(`  诊断：${diag}`);
       for (let i = 0; i < rows.length; i += step) {
         const r = rows[i];
         const t = Number(r.t) + 8 * 3600;
@@ -1340,13 +1343,131 @@ export async function toolWorkoutSeries(
     const hrs = arr.map((r) => Number(r.hr)).filter((n) => n > 0);
     const cads = arr.map((r) => Number(r.cadence)).filter((n) => n > 0);
     const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
+    const diag = analyzeRunDecoupling({}, arr);
     out.push(`${arr[0].date} 场次 ${k}：${arr.length} 个分钟点，均心率 ${avg(hrs)}，最高 ${hrs.length ? Math.max(...hrs) : 0}，均步频 ${avg(cads)} spm`);
+    if (diag) out.push(`  诊断：${diag}`);
     for (const r of arr.slice(0, limit)) {
       out.push(`  ${r.t_beijing}  ${r.hr ? r.hr + " bpm" : "—"}  ${r.cadence ? r.cadence + " spm" : "—"}`);
     }
     if (arr.length > limit) out.push(`  …还有 ${arr.length - limit} 个点`);
   }
   return `分钟级明细（data/series/${usedYear}.csv）：\n` + out.join("\n");
+}
+
+/** 读单场运动的心率/步频序列（先试秒级，再退回分钟级），供同步复盘计算解耦用。 */
+export async function loadWorkoutSeriesRows(
+  env: Env, sql: SqlTag | undefined, workout: Row,
+): Promise<Array<{ hr?: string; cadence?: string }>> {
+  const year = (workout._year || String(workout.date || "").slice(0, 4)).trim();
+  if (!/^\d{4}$/.test(year) || !workout.id) return [];
+  const sec = await cachedGetFile(env, sql, `data/series_sec/${year}/${workout.id}.csv`).catch(() => null);
+  if (sec?.text) {
+    const rows = parseCSV(sec.text);
+    if (rows.length) return rows;
+  }
+  const min = await cachedGetFile(env, sql, `data/series/${year}.csv`).catch(() => null);
+  if (min?.text) {
+    return parseCSV(min.text).filter((r) => r.workout_id === workout.id);
+  }
+  return [];
+}
+
+export const WELLNESS_PATH = "data/wellness.csv";
+const WELLNESS_COLS = ["date", "rpe", "pain", "pain_area", "sleep_feel", "note", "updated_at"];
+
+export interface WellnessEntry {
+  date: string;
+  rpe?: number;
+  pain?: number;
+  pain_area?: string;
+  sleep_feel?: string;
+  note?: string;
+}
+
+/** 读最近 N 条体感/伤痛流水（走 60s 缓存，不存在返回空数组）。 */
+export async function loadWellness(
+  env: Env, sql?: SqlTag, limit = 5,
+): Promise<WellnessEntry[]> {
+  const g = await cachedGetFile(env, sql, WELLNESS_PATH).catch(() => null);
+  if (!g?.text) return [];
+  const rows = parseCSV(g.text)
+    .filter((r) => DATE_RE.test(r.date || ""))
+    .sort((a, b) =>
+      String(a.date || "").localeCompare(String(b.date || ""))
+      || Number(a.updated_at || 0) - Number(b.updated_at || 0));
+  return rows.slice(-limit).reverse().map((r) => ({
+    date: r.date,
+    ...(r.rpe ? { rpe: Number(r.rpe) } : {}),
+    ...(r.pain !== "" && r.pain != null ? { pain: Number(r.pain) } : {}),
+    ...(r.pain_area ? { pain_area: r.pain_area } : {}),
+    ...(r.sleep_feel ? { sleep_feel: r.sleep_feel } : {}),
+    ...(r.note ? { note: r.note } : {}),
+  }));
+}
+
+/** 把近期体感格式化成紧凑行列表，供 data_snapshot 注入。 */
+export function formatWellnessLines(entries: WellnessEntry[]): string[] {
+  return entries.map((e) => {
+    const bits: string[] = [];
+    if (e.rpe != null && Number.isFinite(e.rpe)) bits.push(`RPE ${e.rpe}/10`);
+    if (e.pain != null && Number.isFinite(e.pain)) {
+      bits.push(`${e.pain_area || "伤痛"} ${e.pain}/10`);
+    } else if (e.pain_area) {
+      bits.push(`部位:${e.pain_area}`);
+    }
+    if (e.sleep_feel) bits.push(`状态:${e.sleep_feel}`);
+    if (e.note) bits.push(e.note);
+    return `- ${e.date} ${bits.join("，") || "已记录"}`;
+  });
+}
+
+/** 记录一条身体体感/RPE/伤痛分值到 data/wellness.csv（低风险状态记录，无需二次确认）。 */
+export async function toolLogWellness(
+  env: Env,
+  args: { date?: string; rpe?: number; pain?: number; pain_area?: string; sleep_feel?: string; note?: string },
+  sql?: SqlTag,
+): Promise<string> {
+  if (!env.GH_PAT) return "失败：未配 GH_PAT，无法写入体感记录。";
+  const date = String(args.date || bjToday()).trim();
+  if (!DATE_RE.test(date)) return `失败：日期格式不对（${date}），用 YYYY-MM-DD。`;
+  const rpe = args.rpe != null && Number.isFinite(Number(args.rpe))
+    ? String(Math.min(10, Math.max(1, Math.round(Number(args.rpe))))) : "";
+  const pain = args.pain != null && Number.isFinite(Number(args.pain))
+    ? String(Math.min(10, Math.max(0, Math.round(Number(args.pain))))) : "";
+  const painArea = String(args.pain_area || "").replace(/[\r\n]+/g, " ").trim().slice(0, 40);
+  const sleepFeel = String(args.sleep_feel || "").replace(/[\r\n]+/g, " ").trim().slice(0, 40);
+  const note = String(args.note || "").replace(/[\r\n]+/g, " ").trim().slice(0, 160);
+  if (!rpe && !pain && !painArea && !sleepFeel && !note) {
+    return "失败：至少给一项体感内容（rpe / pain / pain_area / sleep_feel / note）。";
+  }
+  const entry: Record<string, string> = {
+    date, rpe, pain, pain_area: painArea, sleep_feel: sleepFeel, note,
+    updated_at: String(Date.now()),
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cur = await ghGetFile(env, WELLNESS_PATH).catch(() => null);
+    const eol = cur?.text?.includes("\r\n") ? "\r\n" : "\n";
+    const rows = cur?.text ? parseCSV(cur.text) : [];
+    rows.push(entry);
+    const next = stringifyCSV(WELLNESS_COLS, rows, eol);
+    try {
+      await ghPutFile(env, WELLNESS_PATH, next, cur?.sha || "", `bot: 体感记录 ${date}`);
+      invalidateCache(sql, WELLNESS_PATH);
+      return `已记下 ${date} 体感：${formatWellnessLines([{
+        date,
+        ...(rpe ? { rpe: Number(rpe) } : {}),
+        ...(pain !== "" ? { pain: Number(pain) } : {}),
+        ...(painArea ? { pain_area: painArea } : {}),
+        ...(sleepFeel ? { sleep_feel: sleepFeel } : {}),
+        ...(note ? { note } : {}),
+      }])[0].slice(2)}。`;
+    } catch (e) {
+      const msg = String((e as Error).message || e);
+      if (msg.startsWith("Conflict:") && attempt === 0) continue;
+      return `失败：写入体感记录异常（${msg.slice(0, 100)}）。`;
+    }
+  }
+  return "失败：体感记录写入连续冲突，稍后再试。";
 }
 
 /** write_plan：把训练计划写进 plans/（两阶段确认）。只允许写这个目录，绝不碰 data/。 */

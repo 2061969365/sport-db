@@ -106,7 +106,16 @@ function fmtHours(min: number): string {
  * 结果模型把"本周"和"近 7 天"混着用，同一轮里出现 9km 和 0km 两个说法。
  * 纯函数，好测。
  */
-export function buildSnapshot(all: Row[], now = Date.now(), daily?: DailySummary): string {
+export interface SnapshotExtra {
+  /** 当前活跃训练计划的紧凑摘要 */
+  activePlan?: string;
+  /** 最近几条主观体感/伤痛流水（格式如 "- 2026-12-10 RPE 6/10，右腰 1/10"） */
+  wellness?: string[];
+}
+
+export function buildSnapshot(
+  all: Row[], now = Date.now(), daily?: DailySummary, extra?: SnapshotExtra,
+): string {
   const today = bjToday(now);
   const dated = all.filter((r) => /^\d{4}-\d{2}-\d{2}$/.test(r.date || "") && (r.date || "") <= today);
   const head = `今天：${today} ${bjWeekday(now)}（北京时间，以下日期均为北京时间）`;
@@ -167,6 +176,12 @@ export function buildSnapshot(all: Row[], now = Date.now(), daily?: DailySummary
 
   const baseline = buildAbilityBaseline(dated, now);
   if (baseline) out.push(baseline);
+
+  if (extra?.activePlan) out.push(`当前计划：${extra.activePlan}`);
+  if (extra?.wellness?.length) {
+    out.push("近期体感：");
+    for (const line of extra.wellness.slice(0, 5)) out.push(line);
+  }
 
   const merged = mergeSessions(sorted);
   const last = merged.slice(-5).reverse();

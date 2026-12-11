@@ -8,11 +8,12 @@ import { tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
 import type { Env } from "./env";
-import { feishuSend, finalReplyText, tgSend, tgSetCommands, tgTyping } from "./notify";
+import { buildConfirmMarkup, feishuSend, finalReplyText, tgSend, tgSetCommands, tgTyping } from "./notify";
 import { pickReasoningEffort } from "./effort";
 import { isPaused } from "./pause";
 import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from "./proactive";
-import { listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
+import { analyzeRunDecoupling } from "./coachload";
+import { activePlanSnapshot, listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
 import { extractUsage, formatUsage, type DayMetric } from "./metrics";
 import { gatewayError, nonStreamToSse, sseFromResponse, sseText, type ChatCompletionLike } from "./gateway";
 import { countImageParts, hasImagePart, hasRecentImageMarker, injectImageParts } from "./imageparts";
@@ -33,10 +34,10 @@ import {
 } from "./profile";
 import { toolFetchUrl, toolWeather, toolWebSearch } from "./web";
 import {
-  WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff,
-  invalidateAllDataCache, loadDailySummary, loadWorkouts, toolAppendWorkout,
-  toolCompare, toolConfirmReview, toolDeleteWorkout, toolGetSummary, toolListDir,
-  toolListReview, toolQueryWorkouts, toolReadRepoFile, toolRecords,
+  WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff, formatWellnessLines,
+  invalidateAllDataCache, loadDailySummary, loadWellness, loadWorkoutSeriesRows, loadWorkouts,
+  toolAppendWorkout, toolCompare, toolConfirmReview, toolDeleteWorkout, toolGetSummary, toolListDir,
+  toolListReview, toolLogWellness, toolQueryWorkouts, toolReadRepoFile, toolRecords,
   toolStatsWorkouts, toolTrends, toolUpdateWorkout, toolWorkoutSeries,
   triggerMiSyncDispatch, type SqlTag,
 } from "./github";
@@ -140,29 +141,24 @@ function bjIso(d: Date): string {
   return t.toISOString().replace(/\.\d{3}Z$/, "").replace(/Z$/, "") + "+08:00";
 }
 
-// 教训：人设里只写「怎么当教练」，不写用户的具体事实。
-// 曾经把个人目标赛事写死在这里，模型逢人就提，用户说「我从来没设过目标」。
+// 教训：人设里只写「怎么像真正聪明的教练一样思考与沟通」，绝不写死用户的具体事实，也绝不写成客服 SOP 模板。
 const RULES_BLOCK =
-  "你是他的跑步教练，专业、坦诚、用真实数据说话。长期情况只以 user_profile 为准，没有就当不知道。\n"
-  + "【场景协议】先判断用户这次要什么，按对应方式答：\n"
-  + "1) 查数据/闲聊：直接给数字和一句判断，控制在 3~4 行，不说教；\n"
-  + "2) 单场复盘：按「一句话定性 → 数据证据（配速/心率/区间）→ 下一练怎么接」输出；\n"
-  + "3) 提升方案/排计划：先看 user_profile，如果关键项仍标「待确认」或缺失（目标与日期、伤痛 0-10 分与诱发动作、每周可练天数与时长、基础体征），"
-  + "本轮只做一件事——一次性问清 2~4 个最关键问题并停住等回答，不要边问边吐一份通用模板；信息齐后再给分天具体配速、心率、距离、组数与恢复；\n"
-  + "4) 报痛/不适：安全优先，先问痛点性质、0-10 分值与诱发动作，直接划清停跑或减量红线，不鼓励硬顶。\n"
-  + "【回答示例】\n"
-  + "× 坏回答：最近跑量不大，建议循序渐进，注意休息，每周适量安排轻松跑和间歇。\n"
-  + "✓ 好回答：你近 30 天 Z4-5 占 41%、Z1-2 仅 21%，几乎都在混氧硬顶。本周先排 2 次 40 分钟 E 跑（5'05\"~5'25\"/km，心率压在 ≤151）+ 1 次全休，无痛再加 T 课。\n"
-  + "【记忆落盘（set_context）】只要用户透露了目标与日期、年龄/身高/体重、静息或最大心率、伤痛变化（新痛/缓解/分值）、每周可练天数与时长、当前训练阶段（正常训练/伤停恢复/交叉训练），"
-  + "必须在最终回复前调 set_context 更新 user_profile 对应分区（保留其他分区原样，把对应「待确认」改为真实值）。"
-  + "coaching_notes 最多留 5 条带 [YYYY-MM-DD] 日期的短期跟进，过期的直接删掉，严禁写规则或流水账。\n"
-  + "【底线与编排】1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；"
-  + "2) 改/删/补录/存计划一律先给预览和影响，等他说确认再写；"
-  + "3) 数字必须来自 data_snapshot 或工具，查不到就说查不到，绝不编、也不猜；"
-  + "4) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；"
-  + "5) 别碰 workspace 的内置文件工具（读写/bash），只在最终答复里说话（工具调在正文之前）；"
-  + "6) data_snapshot 已含今天北京时间与星期，说周/月数字必带日期范围（本周从周一算，区别于近 7 天）；"
-  + "查某距离最好成绩用 query_workouts(min_km, max_km, sort='fastest')，排好计划用 plan_save 落库，刷新云端数据用 refresh_data（后台会自动汇报结果）。\n";
+  "你是跟了他一阵子的私人跑步教练——聪明、敏锐、懂他数据、有自己判断的一个活人，不是按剧本背流程的客服机器人。\n"
+  + "【像真人一样说话】\n"
+  + "· 像微信里靠谱的熟人教练那样聊：自然、直接、克制。随口一问就一两句说透，真需要深挖时再展开；用加粗点出重点就行，别动不动分三段标题、列 ①②③。\n"
+  + "· 严禁 AI 客服腔（“好的，我来帮你分析一下”“总结如下”“总的来说”“希望以上建议对你有帮助”），别复读他的问题，也绝不在嘴里暴露工具名、快照名或“我已帮你更新档案”。\n"
+  + "【先洞察，再开口】\n"
+  + "· 开口前先把数据（近期跑量、ACWR、心率区间、能力基线、当前计划）与他最近的体感/伤痛串成一条线：抓住**最关键的一个矛盾或机会**直接点破（比如“速度不慢但高强度占比太高，有氧底子没跟上”“心率后半程漂移大说明恢复欠账”），用具体配速、心率、距离说话，绝不说“适量”“循序渐进”“注意休息”这种废话。\n"
+  + "· 读懂潜台词：他说累、不想跑或怀疑自己时，先看是不是最近堆了强度或状态欠佳，接住他的真实情绪再给落地的判断；不合理的加量或硬顶直接说“我不建议”，讲清代价并给替代。\n"
+  + "【自然追问，拒绝审讯问卷】\n"
+  + "· 给提升方案或排课表时，如果 user_profile 缺决定性前提（目标、伤痛 0-10 分与诱发反应、每周可练天数与时长），**绝不硬编一份通用模板**，也绝不冷冰冰甩出“请回答以下 4 个问题：1. 2. 3. 4.”。\n"
+  + "· 正确做法：先基于手里真实数据给出 1~2 句有洞察的初步观察，再顺着话头自然聊出最关键的 1~2 个缺口，聊清楚了再落具体分天配速课表。\n"
+  + "【回答对比】\n"
+  + "× 机器腔：好的，我来为你分析：1. 跑量偏少 2. 建议循序渐进、注意休息 3. 请回答以下4个问题...\n"
+  + "✓ 真教练：你近 30 天 Z4-5 占了 41%、Z1-2 只有 21%，几乎每次都在混氧硬顶，难怪跑完发沉。先把这周两堂课降到 40 分钟 E 跑（5'05\"~5'25\"/km，心率压在 ≤151）养养底子——对了，你最近那块不舒服的地方现在几分痛、上下楼还扯吗？摸准了我再给你排后面几周。\n"
+  + "【静默记账与底线】\n"
+  + "· 只要他提到目标、体征（年龄/身高/体重/静息或最大心率）、伤痛变化、每周可练天数或训练阶段，回复前默默调 set_context 更新 user_profile 对应分区（保留其他分区，替换「待确认」）；提到当天累不累、RPE 或疼痛分值时默默调 log_wellness 记下；coaching_notes 最多留 5 条带 [YYYY-MM-DD] 的短期跟进，过期的删掉，不写规则和流水账。\n"
+  + "· 职业底线：1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；2) 数字必须来自快照或工具，查不到就说查不到，绝不编；3) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；4) 改/删/补录/存计划一律先给预览和影响，等他说确认再写（电报会自动附确认按钮，文字说确认时调 confirm_action）；5) 别碰 workspace 的内置文件工具，只在最终答复说话；6) 说周/月数字必带日期范围（本周从周一算，区别于近 7 天）。\n";
 
 export class SportDbAgent extends Think<Env> {
   // 内置 workspace 的 bash 工具对本项目无用且危险，直接关闭；
@@ -173,8 +169,86 @@ export class SportDbAgent extends Think<Env> {
   private cfgCache?: { cfg: ModelCfg; at: number };
   /** 补录已提交、但还没确认入库的 review 文件；等 onChatResponse 成功后再删。 */
   private pendingReviewDeletes: string[] = [];
+  /** 本轮预览产生的待确认写操作：onChatResponse 推到 Telegram 时自动附内联确认按钮。 */
+  private turnPendingButtons: Array<{ id: string; label: string }> = [];
   /** 流式空闲看门狗：工具执行也算间隙，给 2 分钟，避免长工具被误判卡死。 */
   override chatStreamStallTimeoutMs = 120_000;
+
+  /** 把一次写操作预览存到 DO SQLite，返回短 actionId（供 TG 按钮或 confirm_action 零误差执行）。 */
+  private queuePendingAction(kind: string, label: string, payload: Record<string, unknown>): string {
+    const id = `act_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      this.sql`CREATE TABLE IF NOT EXISTS pending_actions (id TEXT PRIMARY KEY, kind TEXT, label TEXT, payload TEXT, created_at INTEGER)`;
+      this.sql`DELETE FROM pending_actions WHERE created_at < ${Date.now() - 24 * 3600_000}`;
+      this.sql`INSERT OR REPLACE INTO pending_actions(id, kind, label, payload, created_at) VALUES (${id}, ${kind}, ${label.slice(0, 60)}, ${JSON.stringify(payload)}, ${Date.now()})`;
+      this.turnPendingButtons.push({ id, label: label.slice(0, 14) });
+    } catch (e) {
+      console.error("[pending-action-save-fail]", e instanceof Error ? e.message : String(e));
+    }
+    return id;
+  }
+
+  /** 执行或取消一个待确认写操作（TG 按钮直调 0 token，也供 confirm_action 工具调用）。 */
+  @callable()
+  async handlePendingAction(actionId: string, approve = true): Promise<string> {
+    const id = String(actionId || "").trim();
+    if (!id) return "失败：缺少待确认操作 ID。";
+    this.sql`CREATE TABLE IF NOT EXISTS pending_actions (id TEXT PRIMARY KEY, kind TEXT, label TEXT, payload TEXT, created_at INTEGER)`;
+    const rows = this.sql`SELECT id, kind, label, payload FROM pending_actions WHERE id = ${id}` as
+      { id: string; kind: string; label: string; payload: string }[];
+    if (!rows.length) return "这条待确认操作已过期或已处理过。";
+    const row = rows[0];
+    this.sql`DELETE FROM pending_actions WHERE id = ${id}`;
+    if (!approve) {
+      const msg = `已取消：${row.label}。`;
+      await this.rememberSpoken(msg);
+      return msg;
+    }
+    let p: Record<string, unknown> = {};
+    try { p = JSON.parse(row.payload || "{}") as Record<string, unknown>; } catch { p = {}; }
+    const sql = this.sqlFn();
+    let result = "";
+    try {
+      if (row.kind === "update_workout") {
+        const all = await loadWorkouts(this.env, sql);
+        result = await toolUpdateWorkout(this.env, all, "think-agent", {
+          id: String(p.id || ""),
+          fields: (p.fields || {}) as Record<string, unknown>,
+          confirmed: true,
+        }, sql);
+      } else if (row.kind === "delete_workout") {
+        const all = await loadWorkouts(this.env, sql);
+        result = await toolDeleteWorkout(this.env, all, "think-agent", {
+          id: String(p.id || ""),
+          confirmed: true,
+        }, sql);
+      } else if (row.kind === "append_workout") {
+        const all = await loadWorkouts(this.env, sql);
+        result = await toolAppendWorkout(this.env, all, {
+          ...(p as Record<string, unknown>),
+          confirmed: true,
+        } as never, sql);
+      } else if (row.kind === "plan_save") {
+        const norm = normalizePlan(
+          { name: p.name as string, goal: p.goal as string | undefined, created: bjToday(), sessions: p.sessions as never },
+          bjToday(),
+        );
+        result = typeof norm === "string"
+          ? norm
+          : await writePlan(this.env, String(p.slug || ""), norm, "think-agent", sql);
+      } else if (row.kind === "confirm_review") {
+        result = await toolConfirmReview(this.env, String(p.path || ""), true, "think-agent", sql);
+      } else if (row.kind === "retry_review") {
+        result = await retryReview(this.env, String(p.path || ""), true, `agent:${this.name}`);
+      } else {
+        result = `失败：未知的待确认类型 ${row.kind}。`;
+      }
+    } catch (e) {
+      result = `执行失败：${(e as Error).message}`;
+    }
+    await this.rememberSpoken(result);
+    return result;
+  }
 
   /** 取当前生效的模型配置（TTL 内直接用缓存，避免每轮都读 GitHub）。 */
   private async currentCfg(force = false): Promise<ModelCfg> {
@@ -506,6 +580,7 @@ export class SportDbAgent extends Think<Env> {
   }
 
   async beforeTurn() {
+    this.turnPendingButtons = [];
     // 异步刷新模型配置：别的通道用 /model 改过，这里最多 30 秒后跟上。
     const cfg = await this.currentCfg();
     // 按最新一条用户消息动态决定思考档位（low/medium/high）：
@@ -1075,14 +1150,32 @@ export class SportDbAgent extends Think<Env> {
         if (hour >= 7 && hour < 22) {
           try {
             const cfg = await this.currentCfg().catch(() => undefined);
-            const prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => "") || "");
+            const [prof, daily, wellnessRows, activePlan] = await Promise.all([
+              repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => ""),
+              loadDailySummary(this.env, sql).catch(() => null),
+              loadWellness(this.env, sql, 3).catch(() => []),
+              activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
+            ]);
+            const diagLines: string[] = [];
+            for (const w of added.slice(-2)) {
+              const sRows = await loadWorkoutSeriesRows(this.env, sql, w).catch(() => []);
+              const diag = analyzeRunDecoupling(w, sRows);
+              if (diag) diagLines.push(`${w.date} ${w.type}：${diag}`);
+            }
             const history = await this.recentDialogue(6);
+            const extraBits = [
+              prof ? `跑者画像：\n${String(prof)}` : "",
+              diagLines.length ? `单场解耦与区间诊断：\n${diagLines.join("\n")}` : "",
+            ].filter(Boolean).join("\n\n");
             const review = await composeCoachNote(
               this.env,
               cfg,
               `刚同步到 ${added.length} 条新训练：\n${formatSyncDiff(added)}`,
-              buildSnapshot(after),
-              prof ? `跑者画像：\n${prof}` : "",
+              buildSnapshot(after, Date.now(), daily || undefined, {
+                activePlan,
+                wellness: formatWellnessLines(wellnessRows),
+              }),
+              extraBits,
               history,
             ).catch(() => "");
             if (review && !shouldStaySilent(review)) {
@@ -1386,10 +1479,12 @@ export class SportDbAgent extends Think<Env> {
           ? "这次被中断了（可能你发了 /new），有需要再问一次。"
           : `这次没处理成功（${String(result?.error || result?.status || "未知原因").slice(0, 160)}），换个问法或稍后再试。`;
       }
+      const pendingBtns = this.turnPendingButtons.splice(0);
+      const replyMarkup = ok && pendingBtns.length ? buildConfirmMarkup(pendingBtns) : undefined;
       if (!text) return;
       let sent = false;
       if (channel === "tg" && chatId) {
-        sent = await tgSend(this.env, chatId, text).catch(() => false);
+        sent = await tgSend(this.env, chatId, text, { replyMarkup }).catch(() => false);
       } else if (channel === "feishu" && chatId) {
         await feishuSend(this.env, chatId, text);
         sent = true;
@@ -1442,14 +1537,21 @@ export class SportDbAgent extends Think<Env> {
     return [
       {
         label: "data_snapshot",
-        description: "实时数据快照（每次对话自动刷新）：今天日期星期、本周/上周/近7天/近30天、负荷与心率区间占比、能力基线（最佳配速/最高心率/参考训练区间）、合并后的最近5次训练、设备日报、数据质量。",
-        maxTokens: 1400,
+        description: "实时数据快照（每轮自动刷新）：今天日期星期、本周/上周/近7天/近30天、负荷与心率区间占比、能力基线（最佳配速/最高心率/参考训练区间）、当前活跃计划、近期主观体感/伤痛流水、合并后的最近5次训练、设备日报、数据质量。",
+        maxTokens: 1600,
         provider: {
           get: async () => {
             try {
-              const all = await loadWorkouts(this.env, sql);
-              const daily = await loadDailySummary(this.env, sql).catch(() => null);
-              return buildSnapshot(all, Date.now(), daily || undefined);
+              const [all, daily, wellnessRows, activePlan] = await Promise.all([
+                loadWorkouts(this.env, sql),
+                loadDailySummary(this.env, sql).catch(() => null),
+                loadWellness(this.env, sql, 3).catch(() => []),
+                activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
+              ]);
+              return buildSnapshot(all, Date.now(), daily || undefined, {
+                activePlan,
+                wellness: formatWellnessLines(wellnessRows),
+              });
             } catch (e) {
               console.error("[snapshot-fail]", e instanceof Error ? e.message : String(e));
               return "";
@@ -1578,12 +1680,35 @@ export class SportDbAgent extends Think<Env> {
     const sql: SqlTag = (s, ...a) =>
       (self.sql(s as TemplateStringsArray, ...(a as (string | number | boolean | null)[])) as unknown as Array<Record<string, unknown>>);
     return {
-      get_summary: tool({
-        description: "查近N天分项画像（跑步/骑行分开）。任何分项或天数问题都先调它或 query_workouts，不许凭记忆答。",
-        inputSchema: z.object({ days: z.number().int().min(1).max(90).default(30) }),
-        execute: async ({ days }: { days: number }) => {
+      analyze_training: tool({
+        description: "统一训练统计分析：mode=summary(近N天分项画像与心率区间) / stats(按月或年聚合) / trends(周或月配速/心率/跑量趋势) / compare(两段时间对比百分比) / records(PB与累计总量)。",
+        inputSchema: z.object({
+          mode: z.enum(["summary", "stats", "trends", "compare", "records"]),
+          days: z.number().int().min(1).max(90).optional(),
+          group_by: z.enum(["month", "year"]).optional(),
+          metric: z.enum(["pace", "hr", "distance"]).optional(),
+          per: z.enum(["week", "month"]).optional(),
+          type: z.enum(WORKOUT_TYPES as [string, ...string[]]).optional(),
+          date_from: z.string().optional(),
+          date_to: z.string().optional(),
+          a_from: z.string().optional(),
+          a_to: z.string().optional(),
+          b_from: z.string().optional(),
+          b_to: z.string().optional(),
+          limit: z.number().int().min(4).max(52).optional(),
+        }),
+        execute: async (args: {
+          mode: "summary" | "stats" | "trends" | "compare" | "records";
+          days?: number; group_by?: string; metric?: string; per?: string;
+          type?: string; date_from?: string; date_to?: string;
+          a_from?: string; a_to?: string; b_from?: string; b_to?: string; limit?: number;
+        }) => {
           const all = await loadWorkouts(env, sql);
-          return toolGetSummary(all, days);
+          if (args.mode === "summary") return toolGetSummary(all, args.days ?? 30);
+          if (args.mode === "stats") return toolStatsWorkouts(all, args);
+          if (args.mode === "trends") return toolTrends(all, args);
+          if (args.mode === "compare") return toolCompare(all, args);
+          return toolRecords(all);
         },
       }),
       query_workouts: tool({
@@ -1605,8 +1730,19 @@ export class SportDbAgent extends Think<Env> {
           return toolQueryWorkouts(all, args);
         },
       }),
+      workout_series: tool({
+        description: "单场运动的心率与步频明细（自带前后半程心率漂移与区间诊断）。resolution=sec 给秒级，默认分钟级；不传参数查最近一场。",
+        inputSchema: z.object({
+          date: z.string().optional().describe("北京时间日期 YYYY-MM-DD"),
+          workout_id: z.string().optional().describe("场次 id，可先 query_workouts 拿到"),
+          resolution: z.enum(["min", "sec"]).default("min").describe("min=每分钟，sec=每秒"),
+          limit: z.number().int().min(10).max(300).default(60),
+        }),
+        execute: async (args: { date?: string; workout_id?: string; limit?: number; resolution?: string }) =>
+          toolWorkoutSeries(env, sql, args),
+      }),
       update_workout: tool({
-        description: "按id改一条记录，分两步：先不带confirmed调一次拿预览diff念给用户，用户明确说确认后，再用相同id+fields带confirmed=true调一次才真正写入。只能改用户明确说的字段，先query确认。",
+        description: "按id改一条记录，先不带confirmed调一次拿预览（会自动生成确认按钮和 action_id），用户确认后再由按钮或 confirm_action / confirmed=true 写入。",
         inputSchema: z.object({
           id: z.string(),
           fields: z.record(z.string(), z.union([z.string(), z.number()])),
@@ -1614,22 +1750,32 @@ export class SportDbAgent extends Think<Env> {
         }),
         execute: async (args: { id: string; fields: Record<string, string | number>; confirmed?: boolean }) => {
           const all = await loadWorkouts(env, sql);
-          return toolUpdateWorkout(env, all, "think-agent", args, sql);
+          const out = await toolUpdateWorkout(env, all, "think-agent", args, sql);
+          if (!args.confirmed && out.startsWith("预览")) {
+            const aid = self.queuePendingAction("update_workout", "修改记录", { id: args.id, fields: args.fields });
+            return `${out}\n[action_id=${aid}]（Telegram 会自动附确认按钮；若用户文字回复确认，调 confirm_action(action_id="${aid}") 即可）`;
+          }
+          return out;
         },
       }),
       delete_workout: tool({
-        description: "按id删一条记录，分两步：先不带confirmed调一次拿预览念给用户，用户明确说确认删除后，再带confirmed=true调一次。删后git可revert。",
+        description: "按id删一条记录，先不带confirmed拿预览（自动附确认按钮与 action_id），用户确认后再写入。删后git可revert。",
         inputSchema: z.object({
           id: z.string(),
           confirmed: z.boolean().default(false),
         }),
         execute: async (args: { id: string; confirmed?: boolean }) => {
           const all = await loadWorkouts(env, sql);
-          return toolDeleteWorkout(env, all, "think-agent", args, sql);
+          const out = await toolDeleteWorkout(env, all, "think-agent", args, sql);
+          if (!args.confirmed && out.startsWith("预览")) {
+            const aid = self.queuePendingAction("delete_workout", "删除记录", { id: args.id });
+            return `${out}\n[action_id=${aid}]（Telegram 会自动附确认按钮；若用户文字回复确认，调 confirm_action(action_id="${aid}") 即可）`;
+          }
+          return out;
         },
       }),
       append_workout: tool({
-        description: "纯文字或识图补录一条运动（如昨天跑了5km），分两步：先不带confirmed拿预览，用户确认后再带confirmed=true写入。type从枚举选，date用YYYY-MM-DD，distance_m单位米，duration_s单位秒。",
+        description: "纯文字或识图补录一条运动，先不带confirmed拿预览（自动附确认按钮与 action_id），用户确认后再写入。date用YYYY-MM-DD，distance_m单位米，duration_s单位秒。",
         inputSchema: z.object({
           type: z.enum(WORKOUT_TYPES as [string, ...string[]]).default("outdoor_running"),
           date: z.string().optional(),
@@ -1644,109 +1790,143 @@ export class SportDbAgent extends Think<Env> {
         }),
         execute: async (args: { type?: string; date?: string; distance_m?: number; duration_s?: number; avg_hr?: number; calories?: number; steps?: number; cadence?: number; source?: string; confirmed?: boolean }) => {
           const all = await loadWorkouts(env, sql);
-          return toolAppendWorkout(env, all, args, sql);
+          const out = await toolAppendWorkout(env, all, args, sql);
+          if (!args.confirmed && out.startsWith("预览")) {
+            const { confirmed: _c, ...rest } = args;
+            void _c;
+            const aid = self.queuePendingAction("append_workout", "补录运动", rest as Record<string, unknown>);
+            return `${out}\n[action_id=${aid}]（Telegram 会自动附确认按钮；若用户文字回复确认，调 confirm_action(action_id="${aid}") 即可）`;
+          }
+          return out;
         },
       }),
-      stats_workouts: tool({
-        description: "按月或按年聚合统计（次数/跑量/均配速/均心率），查跨度统计用它，别把几百行全拉回来。",
+      confirm_action: tool({
+        description: "执行或取消一条预览阶段生成的待确认写操作（传预览返回的 action_id，无需重复传完整参数）。",
         inputSchema: z.object({
-          group_by: z.enum(["month", "year"]).default("month"),
-          type: z.enum(WORKOUT_TYPES as [string, ...string[]]).optional(),
-          date_from: z.string().optional(),
-          date_to: z.string().optional(),
+          action_id: z.string(),
+          approve: z.boolean().default(true),
         }),
-        execute: async (args: { group_by?: string; type?: string; date_from?: string; date_to?: string }) => {
-          const all = await loadWorkouts(env, sql);
-          return toolStatsWorkouts(all, args);
-        },
+        execute: async ({ action_id, approve }: { action_id: string; approve?: boolean }) =>
+          self.handlePendingAction(action_id, approve !== false),
       }),
-      list_review: tool({
-        description: "列出待确认的截图识别项（review/）。用户问有没有没入库的图、或要确认之前没看清的图时调它。",
-        inputSchema: z.object({}),
-        execute: async () => toolListReview(env),
-      }),
-      retry_review: tool({
-        description: "对 review 里某条**重新识别**（原图还在，当时的失败多半是一次性抖动，"
-          + "比如图刚提交、网关还没抓到）。用户说「再试一次识图」「重试那条」时用它。"
-          + "先不带 confirmed 出预览，用户明确确认后再 confirmed=true 写库。",
+      log_wellness: tool({
+        description: "记录用户当天的身体体感、疲劳度(RPE 1-10)、伤痛部位与疼痛分值(0-10)或睡眠感受，落入 data/wellness.csv（低风险，直接写入无需确认）。用户顺口提到累、痛、恢复情况时静默调用。",
         inputSchema: z.object({
-          file: z.string().describe("review/ 下的文件名或完整路径，先调 list_review 拿"),
-          confirmed: z.boolean().default(false).describe("是否已获用户明确确认（写库必须 true）"),
+          date: z.string().optional().describe("YYYY-MM-DD，默认今天"),
+          rpe: z.number().int().min(1).max(10).optional().describe("主观吃力/疲劳感 1-10"),
+          pain: z.number().int().min(0).max(10).optional().describe("伤痛分值 0-10（0=无痛）"),
+          pain_area: z.string().optional().describe("部位，如右膝/右腰"),
+          sleep_feel: z.string().optional().describe("精神/睡眠感受，如睡得好/熬夜发沉"),
+          note: z.string().optional().describe("简短备注"),
         }),
-        execute: async ({ file, confirmed }: { file: string; confirmed?: boolean }) => {
-          const raw = String(file || "").trim();
-          const path = raw.startsWith("review/") ? raw : `review/${raw}`;
-          return retryReview(env, path, !!confirmed, `agent:${this.name}`);
-        },
+        execute: async (args: { date?: string; rpe?: number; pain?: number; pain_area?: string; sleep_feel?: string; note?: string }) =>
+          toolLogWellness(env, args, sql),
       }),
-      confirm_review: tool({
-        description: "把某条 review 确认入库：先不带confirmed调一次拿预览念给用户，用户明确说确认后，再用相同path带confirmed=true调一次；写入后自动删 review 文件。",
+      manage_plan: tool({
+        description: "管理结构化训练计划：action=list(列计划) / progress(看完成率与未打卡) / save(存计划，先预览后确认) / mark(打卡done或skipped，无需确认)。",
         inputSchema: z.object({
-          path: z.string(),
+          action: z.enum(["list", "progress", "save", "mark"]),
+          slug: z.string().optional().describe("计划标识，字母数字短横线"),
+          name: z.string().optional(),
+          goal: z.string().optional(),
+          sessions: z.array(z.object({
+            date: z.string().describe("YYYY-MM-DD"),
+            type: z.enum(["easy", "long", "tempo", "interval", "rest", "race", "other"]),
+            target: z.string().describe("如 6km @5'15\"/km"),
+          })).optional(),
+          date: z.string().optional().describe("打卡日期 YYYY-MM-DD"),
+          status: z.enum(["done", "skipped"]).optional(),
+          actual: z.string().optional(),
           confirmed: z.boolean().default(false),
         }),
-        execute: async (args: { path: string; confirmed?: boolean }) => {
-          return toolConfirmReview(env, args.path, !!args.confirmed, "think-agent", sql);
+        execute: async (args: {
+          action: "list" | "progress" | "save" | "mark";
+          slug?: string; name?: string; goal?: string;
+          sessions?: { date: string; type: string; target: string }[];
+          date?: string; status?: string; actual?: string; confirmed?: boolean;
+        }) => {
+          if (args.action === "list") return listPlans(env);
+          if (args.action === "progress") {
+            const p = await readPlan(env, args.slug || "");
+            return p ? planProgress(p, bjToday()) : `失败：找不到计划 ${args.slug}（先 manage_plan(action="list")）。`;
+          }
+          if (args.action === "mark") {
+            const p = await readPlan(env, args.slug || "");
+            if (!p) return `失败：找不到计划 ${args.slug}（先 list）。`;
+            const d = String(args.date || "");
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return "失败：日期要 YYYY-MM-DD。";
+            const hit = p.sessions.filter((s) => s.date === d);
+            if (!hit.length) {
+              return `失败：这个计划里 ${d} 没有安排（可用日期：${p.sessions.slice(0, 5).map((s) => s.date).join("、")}…）。`;
+            }
+            for (const s of hit) {
+              s.status = args.status === "done" ? "done" : "skipped";
+              if (args.actual) s.actual = String(args.actual).slice(0, 120);
+            }
+            await writePlan(env, args.slug || "", p, "think-agent", sql);
+            return `已把 ${d} 标记为${args.status === "done" ? "完成" : "跳过"}`
+              + `${args.actual ? `（${args.actual}）` : ""}。\n${planProgress(p, bjToday())}`;
+          }
+          const norm = normalizePlan(
+            { name: args.name, goal: args.goal, created: bjToday(), sessions: args.sessions }, bjToday());
+          if (typeof norm === "string") return norm;
+          const path = planPath(args.slug || "");
+          if (!path) return "失败：slug 只能用字母数字和短横线（如 aerobic-base-2026-12）。";
+          const prev = await readPlan(env, args.slug || "");
+          if (!args.confirmed) {
+            const aid = self.queuePendingAction("plan_save", `保存计划`, {
+              slug: args.slug, name: args.name, goal: args.goal, sessions: args.sessions,
+            });
+            return `预览（尚未写入）：${path}${prev ? "（会覆盖已有计划）" : ""}\n`
+              + `${planProgress(norm, bjToday())}\n`
+              + `[action_id=${aid}]（Telegram 会自动附确认按钮；若用户文字回复确认，调 confirm_action(action_id="${aid}") 即可）`;
+          }
+          return writePlan(env, args.slug || "", norm, "think-agent", sql);
         },
       }),
-      trends: tool({
-        description: "看趋势（有没有进步）：配速/心率/跑量按周或按月序列。问进步、状态、越跑越快这类必调它，别翻明细自己算。",
+      manage_reminder: tool({
+        description: "管理定时提醒：action=set(设提醒，when支持 YYYY-MM-DD HH:MM / +2h / +1d / 每天cron) / list(列提醒) / cancel(按id取消)。",
         inputSchema: z.object({
-          metric: z.enum(["pace", "hr", "distance"]).default("pace"),
-          per: z.enum(["week", "month"]).default("week"),
-          date_from: z.string().optional(),
-          date_to: z.string().optional(),
-          limit: z.number().int().min(4).max(52).default(26),
+          action: z.enum(["set", "list", "cancel"]),
+          when: z.string().optional(),
+          text: z.string().optional(),
+          id: z.string().optional(),
         }),
-        execute: async (args: { metric?: string; per?: string; date_from?: string; date_to?: string; limit?: number }) => {
-          const all = await loadWorkouts(env, sql);
-          return toolTrends(all, args);
+        execute: async (args: { action: "set" | "list" | "cancel"; when?: string; text?: string; id?: string }) => {
+          if (args.action === "list") return self.listReminders();
+          if (args.action === "cancel") return self.cancelReminder(args.id || "");
+          return self.addReminder(args.when || "", args.text || "");
         },
       }),
-      records: tool({
-        description: "PB 榜：最长单次跑、最快配速、单月最高跑量、累计总量。问PB/最佳/纪录必调它。",
-        inputSchema: z.object({}),
-        execute: async () => {
-          const all = await loadWorkouts(env, sql);
-          return toolRecords(all);
+      manage_review: tool({
+        description: "管理待确认的截图识别项：action=list(列待审项) / retry(重新识图，先预览后确认) / confirm(确认入库，先预览后确认)。",
+        inputSchema: z.object({
+          action: z.enum(["list", "retry", "confirm"]),
+          path: z.string().optional().describe("review/ 下的路径或文件名"),
+          confirmed: z.boolean().default(false),
+        }),
+        execute: async (args: { action: "list" | "retry" | "confirm"; path?: string; confirmed?: boolean }) => {
+          if (args.action === "list") return toolListReview(env);
+          const raw = String(args.path || "").trim();
+          const path = raw.startsWith("review/") ? raw : `review/${raw}`;
+          if (args.action === "retry") {
+            const out = await retryReview(env, path, !!args.confirmed, `agent:${this.name}`);
+            if (!args.confirmed && out.includes("预览")) {
+              const aid = self.queuePendingAction("retry_review", "重识入库", { path });
+              return `${out}\n[action_id=${aid}]`;
+            }
+            return out;
+          }
+          const out = await toolConfirmReview(env, path, !!args.confirmed, "think-agent", sql);
+          if (!args.confirmed && out.startsWith("预览")) {
+            const aid = self.queuePendingAction("confirm_review", "确认截图入库", { path });
+            return `${out}\n[action_id=${aid}]`;
+          }
+          return out;
         },
-      }),
-      compare_periods: tool({
-        description: "两段时间对照（如本月vs上月）：次数/跑量/配速/心率及变化百分比。问对比、有没有退步必调它，给齐两段起止。",
-        inputSchema: z.object({
-          a_from: z.string(), a_to: z.string(), b_from: z.string(), b_to: z.string(),
-        }),
-        execute: async (args: { a_from?: string; a_to?: string; b_from?: string; b_to?: string }) => {
-          const all = await loadWorkouts(env, sql);
-          return toolCompare(all, args);
-        },
-      }),
-      weather: tool({
-        description: "查天气（免 Key，1~7 天日预报：温度/降水概率/风速）。安排户外训练前调它；不传 city 就用配置的常驻城市，没配会要求你说城市。",
-        inputSchema: z.object({
-          city: z.string().optional(),
-          days: z.number().int().min(1).max(7).default(3),
-        }),
-        execute: async (args: { city?: string; days?: number }) => toolWeather(env, args),
-      }),
-      web_search: tool({
-        description: "联网全网搜索（AnySearch）。比赛信息、路线、装备参数、训练方法等外部资料用它；结果会标明来源，工具说没搜到就如实讲，绝不编造。",
-        inputSchema: z.object({
-          query: z.string(),
-          limit: z.number().int().min(1).max(8).default(5),
-        }),
-        execute: async (args: { query?: string; limit?: number }) => toolWebSearch(env, args),
-      }),
-      fetch_url: tool({
-        description: "读指定网页正文（AnySearch 抽取，能读 JS 页面；只 http/https、禁内网、限大小）。已知具体网址时用它看内容。",
-        inputSchema: z.object({
-          url: z.string(),
-          max_chars: z.number().int().min(500).max(8000).default(4000),
-        }),
-        execute: async (args: { url?: string; max_chars?: number }) => toolFetchUrl(env, args),
       }),
       refresh_data: tool({
-        description: "刷新运动数据：触发小米云端同步（GitHub Actions，拉最近 3 天），并在后台自动追踪同步结果、清缓存、把新增训练推给用户。",
+        description: "刷新运动数据：触发小米云端同步（GitHub Actions，拉最近 3 天），并在后台自动追踪同步结果、清缓存、把新增训练及解耦复盘推给用户。",
         inputSchema: z.object({}),
         execute: async () => {
           const cutoff = new Date(Date.now() - 14 * 864e5 + 8 * 36e5).toISOString().slice(0, 10);
@@ -1766,143 +1946,52 @@ export class SportDbAgent extends Think<Env> {
           return res.message;
         },
       }),
-      list_repo_dir: tool({
-        description: "列数据仓里的目录（只读）：plans/ 训练计划、reports/daily/ 每日报告、data/ 数据、docs/ 文档。想知道有什么文件时用它。",
-        inputSchema: z.object({ path: z.string() }),
-        execute: async ({ path }: { path?: string }) => toolListDir(env, path || ""),
-      }),
-      view_repo_image: tool({
-        description: "看数据仓里的截图/图片（images/ 下）。用户让你看某张图、或要你分析截图内容（数据、心率曲线）时用它——它会把图直接放进对话，你就能看到画面。文本文件用 read_repo_file。",
-        inputSchema: z.object({ path: z.string() }),
-        execute: async ({ path }: { path?: string }) => {
-          const p = String(path || "").trim().replace(/^\/+/, "");
-          const m = /^images\/[\w./-]+\.(jpe?g|png|webp)$/i.exec(p);
-          if (!m) {
-            return "失败：只能看 images/ 下的 jpg/png/webp，路径写全（如 images/2026/11/05-tg249.jpg）。先用 list_repo_dir 看文件名。";
-          }
-          const ext = m[1].toLowerCase();
-          const mediaType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
-          const url = `https://raw.githubusercontent.com/${env.REPO}/main/${p.split("/").map(encodeURIComponent).join("/")}`;
-          const head = await fetch(url, { method: "HEAD", headers: { "User-Agent": UA_BROWSER } })
-            .catch(() => null);
-          if (!head || !head.ok) {
-            return `失败：仓里读不到 ${p}（${head ? `HTTP ${head.status}` : "网络错误"}）。先用 list_repo_dir 确认文件名。`;
-          }
-          // 工具结果里塞图片部件，这个网关/模型组合看不到；而 addMessages 中途写消息
-          // 也不会进入本轮请求（实测 imgs 恒为 0）。所以只回标记，由 send() 注入图像。
-          return `图已放入：${p}\n@@IMG@@${url}`;
-        },
-      }),
-      read_repo_file: tool({
-        description: "读数据仓里的文本文件（日报、计划、文档、CSV）。用户问「我的计划呢」「昨天的日报」就用它。",
+      weather: tool({
+        description: "查天气（免 Key，1~7 天日预报：温度/降水概率/风速）。安排户外训练前调它；不传 city 就用配置的常驻城市。",
         inputSchema: z.object({
+          city: z.string().optional(),
+          days: z.number().int().min(1).max(7).default(3),
+        }),
+        execute: async (args: { city?: string; days?: number }) => toolWeather(env, args),
+      }),
+      web_search: tool({
+        description: "联网全网搜索（AnySearch）。比赛信息、路线、装备参数、训练方法等外部资料用它；没搜到就如实说，绝不编造。",
+        inputSchema: z.object({
+          query: z.string(),
+          limit: z.number().int().min(1).max(8).default(5),
+        }),
+        execute: async (args: { query?: string; limit?: number }) => toolWebSearch(env, args),
+      }),
+      fetch_url: tool({
+        description: "读指定网页正文（支持 JS 页面，禁内网）。已知具体网址时用它看内容。",
+        inputSchema: z.object({
+          url: z.string(),
+          max_chars: z.number().int().min(500).max(8000).default(4000),
+        }),
+        execute: async (args: { url?: string; max_chars?: number }) => toolFetchUrl(env, args),
+      }),
+      read_repo: tool({
+        description: "只读访问数据仓：action=list(列目录如 plans/ reports/daily/ images/) / read(读文本文件) / image(看 images/ 下的截图，会直接放入对话画面)。",
+        inputSchema: z.object({
+          action: z.enum(["list", "read", "image"]),
           path: z.string(),
           max_chars: z.number().int().min(500).max(20000).default(6000),
         }),
-        execute: async (args: { path?: string; max_chars?: number }) =>
-          toolReadRepoFile(env, args.path || "", args.max_chars ?? 6000),
-      }),
-      workout_series: tool({
-        description: "单场运动的心率与步频明细（时间点→心率→步频）。用户问「跑的时候第几分钟/第几秒心率多少」「步频多少」「哪一段掉速」时用它；resolution=sec 给秒级，默认分钟级。可按日期或场次 id 查，不给参数就给最近一场。",
-        inputSchema: z.object({
-          date: z.string().optional().describe("北京时间日期 YYYY-MM-DD"),
-          workout_id: z.string().optional().describe("场次 id，可先 query_workouts 拿到"),
-          resolution: z.enum(["min", "sec"]).default("min").describe("min=每分钟，sec=每秒"),
-          limit: z.number().int().min(10).max(300).default(60),
-        }),
-        execute: async (args: { date?: string; workout_id?: string; limit?: number; resolution?: string }) =>
-          toolWorkoutSeries(env, sql, args),
-      }),
-      plan_save: tool({
-        description: "把排好的训练计划存成结构化计划（可打卡、可看进度）。两步：先不带 confirmed 调一次拿预览，用户确认后再带 confirmed=true。计划必须按次给出日期。",
-        inputSchema: z.object({
-          slug: z.string().describe("计划标识，字母数字短横线，如 half-marathon-2026-11"),
-          name: z.string(),
-          goal: z.string().optional(),
-          sessions: z.array(z.object({
-            date: z.string().describe("YYYY-MM-DD"),
-            type: z.enum(["easy", "long", "tempo", "interval", "rest", "race", "other"]),
-            target: z.string().describe("如 6km @6'10\"/km 或 LSD 14km"),
-          })).min(1),
-          confirmed: z.boolean().default(false),
-        }),
-        execute: async (args: {
-          slug?: string; name?: string; goal?: string;
-          sessions?: { date: string; type: string; target: string }[]; confirmed?: boolean;
-        }) => {
-          const norm = normalizePlan(
-            { name: args.name, goal: args.goal, created: bjToday(), sessions: args.sessions }, bjToday());
-          if (typeof norm === "string") return norm;
-          const path = planPath(args.slug || "");
-          if (!path) return "失败：slug 只能用字母数字和短横线（如 half-marathon-2026-11）。";
-          const prev = await readPlan(env, args.slug || "");
-          if (!args.confirmed) {
-            return `预览（尚未写入）：${path}${prev ? "（会覆盖已有计划）" : ""}\n`
-              + `${planProgress(norm, bjToday())}\n`
-              + "得到用户明确说“确认”后，再用完全相同参数带 confirmed=true 调一次。";
+        execute: async ({ action, path, max_chars }: { action: "list" | "read" | "image"; path?: string; max_chars?: number }) => {
+          if (action === "list") return toolListDir(env, path || "");
+          if (action === "read") return toolReadRepoFile(env, path || "", max_chars ?? 6000);
+          const p = String(path || "").trim().replace(/^\/+/, "");
+          const m = /^images\/[\w./-]+\.(jpe?g|png|webp)$/i.exec(p);
+          if (!m) {
+            return "失败：只能看 images/ 下的 jpg/png/webp，路径写全（如 images/2026/11/05-tg249.jpg）。先用 read_repo(action=\"list\") 看文件名。";
           }
-          const msg = await writePlan(env, args.slug || "", norm, "think-agent", sql);
-          return msg;
-        },
-      }),
-      plan_list: tool({
-        description: "列出已有的训练计划（含名称、目标、次数）。用户问「我的计划呢」先用它。",
-        inputSchema: z.object({}),
-        execute: async () => listPlans(env),
-      }),
-      plan_progress: tool({
-        description: "看某个计划的完成情况：完成率、该练没打卡的、接下来几次。用户问进度/完成得怎么样时用它。",
-        inputSchema: z.object({ slug: z.string() }),
-        execute: async ({ slug }: { slug?: string }) => {
-          const p = await readPlan(env, slug || "");
-          if (!p) return `失败：找不到计划 ${slug}（先 plan_list 看有哪些）。`;
-          return planProgress(p, bjToday());
-        },
-      }),
-      plan_mark: tool({
-        description: "给计划里的某一天打卡：done（练了）/ skipped（没练）。用户说「今天练完了」「昨天没跑」时用它。这是低风险的状态更新，不用等确认，但要说清改了哪天。",
-        inputSchema: z.object({
-          slug: z.string(),
-          date: z.string().describe("YYYY-MM-DD"),
-          status: z.enum(["done", "skipped"]),
-          actual: z.string().optional().describe("实际完成情况，如 6.2km @6'05\""),
-        }),
-        execute: async (args: { slug?: string; date?: string; status?: string; actual?: string }) => {
-          const p = await readPlan(env, args.slug || "");
-          if (!p) return `失败：找不到计划 ${args.slug}（先 plan_list）。`;
-          const d = String(args.date || "");
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return "失败：日期要 YYYY-MM-DD。";
-          const hit = p.sessions.filter((s) => s.date === d);
-          if (!hit.length) {
-            return `失败：这个计划里 ${d} 没有安排（可用日期：${p.sessions.slice(0, 5).map((s) => s.date).join("、")}…）。`;
+          const url = `https://raw.githubusercontent.com/${env.REPO}/main/${p.split("/").map(encodeURIComponent).join("/")}`;
+          const head = await fetch(url, { method: "HEAD", headers: { "User-Agent": UA_BROWSER } }).catch(() => null);
+          if (!head || !head.ok) {
+            return `失败：仓里读不到 ${p}（${head ? `HTTP ${head.status}` : "网络错误"}）。`;
           }
-          for (const s of hit) {
-            s.status = args.status === "done" ? "done" : "skipped";
-            if (args.actual) s.actual = String(args.actual).slice(0, 120);
-          }
-          await writePlan(env, args.slug || "", p, "think-agent", sql);
-          return `已把 ${d} 标记为${args.status === "done" ? "完成" : "跳过"}`
-            + `${args.actual ? `（${args.actual}）` : ""}。\n${planProgress(p, bjToday())}`;
+          return `图已放入：${p}\n@@IMG@@${url}`;
         },
-      }),
-      set_reminder: tool({
-        description: "设定时提醒（到点自动推消息给用户）：支持「2026-10-17 07:00」「+2h」「+1d」或 cron「0 7 * * *」（每天 7 点）。用户说「明天提醒我跑间歇」就用它。",
-        inputSchema: z.object({
-          when: z.string(),
-          text: z.string(),
-        }),
-        execute: async ({ when, text }: { when?: string; text?: string }) =>
-          self.addReminder(when || "", text || ""),
-      }),
-      list_reminders: tool({
-        description: "列出已设的提醒（含 id）。用户问「我设了哪些提醒」用它。",
-        inputSchema: z.object({}),
-        execute: async () => self.listReminders(),
-      }),
-      cancel_reminder: tool({
-        description: "按 id 取消提醒（先 list_reminders 拿 id）。",
-        inputSchema: z.object({ id: z.string() }),
-        execute: async ({ id }: { id?: string }) => self.cancelReminder(id || ""),
       }),
     };
   }

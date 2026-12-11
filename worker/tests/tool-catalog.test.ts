@@ -28,16 +28,16 @@ function toolNames(): string[] {
   return out;
 }
 
-test("精简后的核心工具注册完整，且规则包含场景协议、示例与记忆落盘触发", () => {
+test("精简后的 16 个高内聚工具注册完整，且规则自然无机器人腔、包含记忆落盘", () => {
   const tools = toolNames();
-  assert.ok(tools.length >= 24 && tools.length <= 28, `工具数量异常：${tools.length}`);
+  assert.equal(tools.length, 16, `工具数量应精简为 16 个，实际 ${tools.length}（${tools.join(", ")}）`);
   const rules = rulesText();
-  assert.match(rules, /【场景协议】/, "缺少场景分流协议");
-  assert.match(rules, /【回答示例】/, "缺少正反回答示例");
-  assert.match(rules, /【记忆落盘（set_context）】/, "缺少 set_context 明确触发条件");
-  for (const keyTool of ["query_workouts", "plan_save", "refresh_data"]) {
-    assert.ok(rules.includes(keyTool), `核心编排工具 ${keyTool} 应在规则里说明`);
-  }
+  assert.match(rules, /【像真人一样说话】/, "缺少去机器腔人设指引");
+  assert.match(rules, /【先洞察，再开口】/, "缺少数据串联洞察指引");
+  assert.match(rules, /【自然追问，拒绝审讯问卷】/, "缺少自然追问指引");
+  assert.match(rules, /set_context/, "缺少 set_context 明确触发条件");
+  assert.match(rules, /log_wellness/, "缺少 log_wellness 体感记账说明");
+  assert.match(rules, /confirm_action/, "缺少 confirm_action 说明");
 });
 
 test("规则块不能被 maxTokens 截断", () => {
@@ -47,9 +47,9 @@ test("规则块不能被 maxTokens 截断", () => {
   assert.ok(rules.length < cap - 100, `规则正文 ${rules.length} 字，已顶到 ${cap} 上限`);
 });
 
-test("计划只走 plan_save，已移除冗余的 write_plan", () => {
+test("计划统一走 manage_plan，已移除冗余的 write_plan", () => {
   const tools = toolNames();
-  assert.equal(tools.includes("plan_save"), true, "缺少 plan_save");
+  assert.equal(tools.includes("manage_plan"), true, "缺少 manage_plan");
   assert.equal(tools.includes("write_plan"), false, "write_plan 应当已移除");
 });
 
