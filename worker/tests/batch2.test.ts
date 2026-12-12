@@ -45,7 +45,7 @@ test("analyzeRunDecoupling：正确算出单场区间占比与前后半程心率
   ];
   const out = analyzeRunDecoupling(workout, series);
   assert.match(out, /区间分布：Z1-2 33%\(10分\) \/ Z3 33%\(10分\) \/ Z4-5 33%\(10分\)/);
-  assert.match(out, /前后半程心率：152 → 166 bpm（\+14 \/ \+9\.2%）/);
+  assert.match(out, /前后半程心率：152 → 166 bpm（\+14 \/ \+9\.2%/);
   assert.match(out, /步频：前半 176 → 后半 170 spm/);
 });
 

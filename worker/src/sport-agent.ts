@@ -8,12 +8,16 @@ import { tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
 import type { Env } from "./env";
-import { buildConfirmMarkup, feishuSend, finalReplyText, tgSend, tgSetCommands, tgTyping } from "./notify";
+import {
+  buildConfirmMarkup, buildWellnessMarkup, feishuSend, finalReplyText, splitForTg,
+  tgDeleteMessage, tgEditMessage, tgSend, tgSendReturnId, tgSetCommands, tgTyping,
+  type TgSendOptions,
+} from "./notify";
 import { pickReasoningEffort, type ReasoningEffort } from "./effort";
 import { injectTurnReasoning, stripTurnReasoning, tapSseStream } from "./reasoning";
 import { isPaused } from "./pause";
 import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from "./proactive";
-import { analyzeRunDecoupling, buildTrainingDiagnosis } from "./coachload";
+import { analyzeRunDecoupling, buildTrainingDiagnosis, formatKmSplitsBlock } from "./coachload";
 import { activePlanSnapshot, listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
 import { extractUsage, formatUsage, type DayMetric } from "./metrics";
 import { gatewayError, nonStreamToSse, sseFromResponse, sseText, type ChatCompletionLike } from "./gateway";
@@ -35,7 +39,7 @@ import {
 } from "./profile";
 import { toolFetchUrl, toolWeather, toolWebSearch } from "./web";
 import {
-  WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff, formatWellnessLines,
+  RUN_TYPES, WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff, formatWellnessLines,
   invalidateAllDataCache, loadDailySummary, loadWellness, loadWorkoutSeriesRows, loadWorkouts,
   toolAppendWorkout, toolCompare, toolConfirmReview, toolDeleteWorkout, toolGetSummary, toolListDir,
   toolListReview, toolLogWellness, toolQueryWorkouts, toolReadRepoFile, toolRecords,
@@ -177,8 +181,77 @@ export class SportDbAgent extends Think<Env> {
   private pendingReviewDeletes: string[] = [];
   /** 本轮预览产生的待确认写操作：onChatResponse 推到 Telegram 时自动附内联确认按钮。 */
   private turnPendingButtons: Array<{ id: string; label: string }> = [];
+  /** Telegram 长思考进度保活（连续 typing + 5.5 秒后发轻量占位，出结果后原地编辑替换）。 */
+  private tgTypingTimer?: ReturnType<typeof setInterval>;
+  private tgProgressDelay?: ReturnType<typeof setTimeout>;
+  private tgProgressMsg?: { chatId: string; messageId: number; updated?: boolean };
   /** 流式空闲看门狗：工具执行也算间隙，给 2 分钟，避免长工具被误判卡死。 */
   override chatStreamStallTimeoutMs = 120_000;
+
+  /** 读取当前回复目标（供进度占位、推送、错误兜底复用）。 */
+  private currentReplyTarget(): { channel: string; chatId: string } {
+    try {
+      const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
+        { channel?: string; chat_id?: string }[];
+      return { channel: tv[0]?.channel || "", chatId: tv[0]?.chat_id || "" };
+    } catch {
+      return { channel: "", chatId: "" };
+    }
+  }
+
+  /** 启动 Telegram 长轮次进度保活：每 4.5s 续发 typing，超过 5.5s 发一条轻提示，完成后原地替换。 */
+  private startTgProgress(effort: ReasoningEffort): void {
+    this.stopTgProgress();
+    const { channel, chatId } = this.currentReplyTarget();
+    if (channel !== "tg" || !chatId || !this.env.TG_BOT_TOKEN) return;
+    const startedAt = Date.now();
+    this.tgTypingTimer = setInterval(() => {
+      if (Date.now() - startedAt > 75_000) {
+        if (this.tgTypingTimer) { clearInterval(this.tgTypingTimer); this.tgTypingTimer = undefined; }
+        return;
+      }
+      void tgTyping(this.env, chatId);
+    }, 4500);
+    // off 档通常 5s 内直出，不发占位避免闪烁；low/high 超过 5.5s 给个轻提示消除干等感。
+    if (effort !== "off") {
+      const hint = effort === "high" ? "⏳ 正在翻你的训练数据并分析…" : "⏳ 正在查一下你的记录…";
+      this.tgProgressDelay = setTimeout(() => {
+        this.tgProgressDelay = undefined;
+        void tgSendReturnId(this.env, chatId, hint).then((mid) => {
+          // 如果异步发完时本轮已经结束（timer 已被清掉），立刻删掉避免留孤儿占位
+          if (mid && this.tgTypingTimer) {
+            this.tgProgressMsg = { chatId, messageId: mid };
+          } else if (mid) {
+            void tgDeleteMessage(this.env, chatId, mid);
+          }
+        });
+      }, 5500);
+    }
+  }
+
+  /** 结束进度保活并取出待原地替换的占位消息（若有）。 */
+  private stopTgProgress(): { chatId: string; messageId: number } | null {
+    if (this.tgTypingTimer) { clearInterval(this.tgTypingTimer); this.tgTypingTimer = undefined; }
+    if (this.tgProgressDelay) { clearTimeout(this.tgProgressDelay); this.tgProgressDelay = undefined; }
+    const msg = this.tgProgressMsg;
+    this.tgProgressMsg = undefined;
+    return msg ? { chatId: msg.chatId, messageId: msg.messageId } : null;
+  }
+
+  /** 跑后一键体感按钮回调（0 token 直接写 data/wellness.csv，并记入对话历史）。 */
+  @callable()
+  async logQuickWellness(date: string, rpe: number, feel: string): Promise<string> {
+    const sql = this.sqlFn();
+    const cleanFeel = String(feel || "").trim().slice(0, 16);
+    const out = await toolLogWellness(this.env, {
+      date,
+      rpe,
+      sleep_feel: cleanFeel,
+      note: `跑后一键体感：${cleanFeel}`,
+    }, sql);
+    await this.rememberSpoken(out);
+    return `${out} ✅`;
+  }
 
   /** 把一次写操作预览存到 DO SQLite，返回短 actionId（供 TG 按钮或 confirm_action 零误差执行）。 */
   private queuePendingAction(kind: string, label: string, payload: Record<string, unknown>): string {
@@ -663,6 +736,7 @@ export class SportDbAgent extends Think<Env> {
     const activeTools = ctx?.tools
       ? Object.keys(ctx.tools).filter((k) => !WORKSPACE_TOOL_NAMES.has(k))
       : undefined;
+    this.startTgProgress(reasoningEffort);
     return {
       model: this.buildModel(cfg, reasoningEffort),
       ...(activeTools ? { activeTools } : {}),
@@ -1072,16 +1146,32 @@ export class SportDbAgent extends Think<Env> {
   }
 
   /** 把主动/后台消息推到当前记录的回复通道，并写入 pwa_reply 供网页端查看。 */
-  private async pushChannelMessage(body: string): Promise<string> {
-    const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
-      { channel?: string; chat_id?: string }[];
-    const channel = tv[0]?.channel || "";
-    const chatId = tv[0]?.chat_id || "";
-    if (channel === "tg" && chatId) await tgSend(this.env, chatId, body);
+  private async pushChannelMessage(body: string, opts?: TgSendOptions): Promise<string> {
+    const { channel, chatId } = this.currentReplyTarget();
+    if (channel === "tg" && chatId) await tgSend(this.env, chatId, body, opts);
     else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body);
     this.sql`CREATE TABLE IF NOT EXISTS pwa_reply (slot TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
     this.sql`INSERT OR REPLACE INTO pwa_reply(slot, text, at) VALUES ('latest', ${body}, ${Date.now()})`;
     return channel;
+  }
+
+  /** 记录最近已自动复盘过的运动 id，避免定时同步与手动刷新重复推送。 */
+  private setLastReviewedWorkoutId(id: string): void {
+    if (!id) return;
+    try {
+      this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
+      this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('last_reviewed_workout_id', ${id})`;
+    } catch { /* 忽略 */ }
+  }
+
+  private getLastReviewedWorkoutId(): string {
+    try {
+      this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
+      const rows = this.sql`SELECT v FROM bot_meta WHERE k = 'last_reviewed_workout_id'` as { v?: string }[];
+      return rows[0]?.v || "";
+    } catch {
+      return "";
+    }
   }
 
   /**
@@ -1112,6 +1202,61 @@ export class SportDbAgent extends Think<Env> {
       // 注意：sql 必须是箭头闭包、以方法形式调 this.sql（bind/摘出来都会丢 ctx）
       const sql = this.sqlFn();
       const all = await loadWorkouts(this.env, sql);
+
+      // 优先检查 GitHub Actions 定时同步进来的全新跑步记录（昨天或今天、且未推送过）：
+      // 首次运行只静默记下当前最新 id，绝不对旧训练补推骚扰。
+      const runs = all.filter((r) => RUN_TYPES.includes(r.type || "") && r.id && r.date)
+        .sort((a, b) => String(a.date).localeCompare(String(b.date)) || Number(a.start_utc || 0) - Number(b.start_utc || 0));
+      const latestRun = runs[runs.length - 1];
+      const prevSeenId = this.getLastReviewedWorkoutId();
+      if (latestRun?.id && !prevSeenId) {
+        this.setLastReviewedWorkoutId(latestRun.id);
+      } else if (latestRun?.id && latestRun.id !== prevSeenId) {
+        const yesterday = new Date(Date.now() - 864e5 + 8 * 36e5).toISOString().slice(0, 10);
+        this.setLastReviewedWorkoutId(latestRun.id);
+        if ((latestRun.date || "") >= yesterday) {
+          try {
+            const [cfg, prof, daily, wellnessRows, activePlan, sRows] = await Promise.all([
+              this.currentCfg().catch(() => undefined),
+              repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => ""),
+              loadDailySummary(this.env, sql).catch(() => null),
+              loadWellness(this.env, sql, 3).catch(() => []),
+              activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
+              loadWorkoutSeriesRows(this.env, sql, latestRun).catch(() => []),
+            ]);
+            const diag = analyzeRunDecoupling(latestRun, sRows);
+            const splits = formatKmSplitsBlock(latestRun, sRows);
+            const extraBits = [
+              prof ? `跑者画像：\n${String(prof)}` : "",
+              diag ? `本场诊断：${diag}` : "",
+              splits ? `每公里分段：\n${splits}` : "",
+            ].filter(Boolean).join("\n\n");
+            const history = await this.recentDialogue(6);
+            const review = await composeCoachNote(
+              this.env,
+              cfg,
+              `刚自动同步到一场新跑步：${formatSyncDiff([latestRun])}\n用 2~3 句自然教练口吻给出跑后短复盘（结合真实配速分段/Pa:HR 解耦或心率，绝不复述整张表）。`,
+              buildSnapshot(all, Date.now(), daily || undefined, {
+                activePlan,
+                wellness: formatWellnessLines(wellnessRows),
+              }),
+              extraBits,
+              history,
+            ).catch(() => "");
+            if (review && !shouldStaySilent(review)) {
+              const body = `🏃 ${review}\n\n顺手点一下这场体感，我记到档案里：`;
+              await this.pushChannelMessage(body, { replyMarkup: buildWellnessMarkup(latestRun.date) });
+              await this.rememberSpoken(body);
+              this.sql`INSERT OR REPLACE INTO proactive_log(id, text, at) VALUES (${`postrun-${latestRun.id}`}, ${body}, ${Date.now()})`;
+              console.log(`[proactive-postrun-sent] ${latestRun.id}`);
+              return `sent-postrun: ${latestRun.id}`;
+            }
+          } catch (e) {
+            console.error("[proactive-postrun-fail]", e instanceof Error ? e.message : String(e));
+          }
+        }
+      }
+
       let prof = "";
       try {
         prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get() || "");
@@ -1226,7 +1371,8 @@ export class SportDbAgent extends Think<Env> {
             for (const w of added.slice(-2)) {
               const sRows = await loadWorkoutSeriesRows(this.env, sql, w).catch(() => []);
               const diag = analyzeRunDecoupling(w, sRows);
-              if (diag) diagLines.push(`${w.date} ${w.type}：${diag}`);
+              const splits = formatKmSplitsBlock(w, sRows);
+              if (diag) diagLines.push(`${w.date} ${w.type}：${diag}${splits ? `\n每公里分段：\n${splits}` : ""}`);
             }
             const history = await this.recentDialogue(6);
             const extraBits = [
@@ -1251,7 +1397,11 @@ export class SportDbAgent extends Think<Env> {
         }
       }
 
-      await this.pushChannelMessage(body);
+      const latestAddedRun = [...added].reverse().find((w) => RUN_TYPES.includes(w.type || ""));
+      if (latestAddedRun?.id) this.setLastReviewedWorkoutId(latestAddedRun.id);
+      const wellMarkup = latestAddedRun?.date ? buildWellnessMarkup(latestAddedRun.date) : undefined;
+      if (wellMarkup) body += "\n\n顺手点一下这场体感，我记到档案里：";
+      await this.pushChannelMessage(body, wellMarkup ? { replyMarkup: wellMarkup } : undefined);
       await this.rememberSpoken(body);
     } catch (e) {
       console.error("[pollMiSync-fail]", e instanceof Error ? e.message : String(e));
@@ -1369,6 +1519,7 @@ export class SportDbAgent extends Think<Env> {
    * 不实现它 = 网关抽风时用户永远等不到任何消息（只有日志），这是最伤体验的失败模式。
    */
   async onChatError(error: unknown, ctx?: { classification?: string }): Promise<unknown> {
+    const prog = this.stopTgProgress();
     const raw = error instanceof Error ? error.message : String(error);
     console.error("[chat-error]", ctx?.classification || "", raw.slice(0, 300));
     // 关键：失败的 turn 不会走 onChatResponse，图片就会永久留在历史里，
@@ -1376,10 +1527,7 @@ export class SportDbAgent extends Think<Env> {
     await this.stripImageParts().catch(() => null);
     this.bumpMetrics({ errors: 1 });
     try {
-      const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
-        { channel?: string; chat_id?: string }[];
-      const channel = tv[0]?.channel || "";
-      const chatId = tv[0]?.chat_id || "";
+      const { channel, chatId } = this.currentReplyTarget();
       const cls = String(ctx?.classification || "");
       const hint = /the request is invalid/.test(raw)
         ? "网关的图片通道这会儿不通（免费额度或上游限制），图已存档不会丢——"
@@ -1394,8 +1542,15 @@ export class SportDbAgent extends Think<Env> {
           ? "模型服务这会儿不可用（重试过也没成），过几分钟再试；你的数据没受影响。"
           : "这次没答上来。可以再发一次，或把问题拆小一点。";
       const body = `⚠️ ${hint}\n（技术原因：${raw.slice(0, 160)}）`;
-      if (channel === "tg" && chatId) await tgSend(this.env, chatId, body);
-      else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body);
+      if (channel === "tg" && chatId) {
+        const edited = prog && prog.chatId === chatId
+          ? await tgEditMessage(this.env, chatId, prog.messageId, body).catch(() => false)
+          : false;
+        if (!edited) {
+          if (prog) await tgDeleteMessage(this.env, prog.chatId, prog.messageId);
+          await tgSend(this.env, chatId, body);
+        }
+      } else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body);
       this.sql`CREATE TABLE IF NOT EXISTS pwa_reply (slot TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
       this.sql`INSERT OR REPLACE INTO pwa_reply(slot, text, at) VALUES ('latest', ${body}, ${Date.now()})`;
       this.sql`CREATE TABLE IF NOT EXISTS error_log(id TEXT PRIMARY KEY, msg TEXT, at INTEGER)`;
@@ -1406,17 +1561,22 @@ export class SportDbAgent extends Think<Env> {
     return error;
   }
 
-  /** 每一步结束时刷新 TG「正在输入」，记 token/工具用量。 */
+  /** 每一步结束时刷新 TG「正在输入」，记 token/工具用量，并在拿到工具数据后温和更新一次进度文案。 */
   async onStepFinish(step?: unknown): Promise<void> {
+    let hadTools = false;
     try {
       const u = extractUsage(step);
+      hadTools = u.toolCalls > 0;
       this.bumpMetrics({ inTok: u.inTok, outTok: u.outTok, toolCalls: u.toolCalls });
     } catch { /* 记账失败不影响对话 */ }
     try {
-      const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
-        { channel?: string; chat_id?: string }[];
-      if (tv[0]?.channel === "tg" && tv[0]?.chat_id) {
-        await tgTyping(this.env, tv[0].chat_id);
+      const { channel, chatId } = this.currentReplyTarget();
+      if (channel === "tg" && chatId) {
+        await tgTyping(this.env, chatId);
+        if (hadTools && this.tgProgressMsg && !this.tgProgressMsg.updated && this.tgProgressMsg.chatId === chatId) {
+          this.tgProgressMsg.updated = true;
+          await tgEditMessage(this.env, chatId, this.tgProgressMsg.messageId, "⏳ 数据已拿全，正在整理建议…").catch(() => false);
+        }
       }
     } catch { /* 指示丢了无所谓 */ }
   }
@@ -1508,19 +1668,20 @@ export class SportDbAgent extends Think<Env> {
    * 重启后 hook 可能被重放（recovered），用 requestId 去重避免重复推送。
    */
   async onChatResponse(result: { message?: unknown; requestId?: string; status?: string; error?: string }): Promise<void> {
+    const prog = this.stopTgProgress();
     const completed = result?.status === "completed";
     await this.stripImageParts(completed).catch(() => null);
     try {
       const reqId = String(result?.requestId || "") || `t${Date.now()}`;
       this.sql`CREATE TABLE IF NOT EXISTS notified (id TEXT PRIMARY KEY, at INTEGER)`;
       const seen = this.sql`SELECT id FROM notified WHERE id = ${reqId}` as { id: string }[];
-      if (seen.length) return;
+      if (seen.length) {
+        if (prog) await tgDeleteMessage(this.env, prog.chatId, prog.messageId);
+        return;
+      }
       this.sql`DELETE FROM notified WHERE at < ${Date.now() - 3 * 864e5}`;
 
-      const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
-        { channel?: string; chat_id?: string }[];
-      const channel = tv[0]?.channel || "";
-      const chatId = tv[0]?.chat_id || "";
+      const { channel, chatId } = this.currentReplyTarget();
 
       // 空回复兜底：放在 requestId 去重之后，hook 重放时不会重复提示。
       const parts = (result?.message as { parts?: { type?: string; text?: string }[] })?.parts;
@@ -1529,8 +1690,15 @@ export class SportDbAgent extends Think<Env> {
       if (completed && !hasText) {
         console.warn("[empty-reply] completed without text");
         const body = "这次没生成出内容（模型返回了空回复）。再发一次就好，你的数据没受影响。";
-        if (channel === "tg" && chatId) await tgSend(this.env, chatId, body).catch(() => null);
-        else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body).catch(() => null);
+        if (channel === "tg" && chatId) {
+          const edited = prog && prog.chatId === chatId
+            ? await tgEditMessage(this.env, chatId, prog.messageId, body).catch(() => false)
+            : false;
+          if (!edited) {
+            if (prog) await tgDeleteMessage(this.env, prog.chatId, prog.messageId);
+            await tgSend(this.env, chatId, body).catch(() => null);
+          }
+        } else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body).catch(() => null);
         this.sql`CREATE TABLE IF NOT EXISTS pwa_reply (slot TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
         this.sql`INSERT OR REPLACE INTO pwa_reply(slot, text, at) VALUES ('latest', ${body}, ${Date.now()})`;
         this.sql`INSERT OR REPLACE INTO notified(id, at) VALUES (${reqId}, ${Date.now()})`;
@@ -1547,10 +1715,20 @@ export class SportDbAgent extends Think<Env> {
       }
       const pendingBtns = this.turnPendingButtons.splice(0);
       const replyMarkup = ok && pendingBtns.length ? buildConfirmMarkup(pendingBtns) : undefined;
-      if (!text) return;
+      if (!text) {
+        if (prog) await tgDeleteMessage(this.env, prog.chatId, prog.messageId);
+        return;
+      }
       let sent = false;
       if (channel === "tg" && chatId) {
-        sent = await tgSend(this.env, chatId, text, { replyMarkup }).catch(() => false);
+        // 单条能装下且有进度占位：原地编辑替换（零多余提示音，不留孤儿“正在分析”）
+        if (prog && prog.chatId === chatId && splitForTg(text).length === 1) {
+          sent = await tgEditMessage(this.env, chatId, prog.messageId, text, { replyMarkup }).catch(() => false);
+        }
+        if (!sent) {
+          if (prog) await tgDeleteMessage(this.env, prog.chatId, prog.messageId);
+          sent = await tgSend(this.env, chatId, text, { replyMarkup }).catch(() => false);
+        }
       } else if (channel === "feishu" && chatId) {
         await feishuSend(this.env, chatId, text);
         sent = true;
@@ -1600,31 +1778,9 @@ export class SportDbAgent extends Think<Env> {
       maxTokens: 1500,
       provider: repoProfileProvider(this.env, path, sql, seed),
     });
+    // 顺序针对 KV Prompt Cache 优化：静态 rules → 稳定长期画像/备忘 → 每轮变化的 data_snapshot 放最后，
+    // 避免快照每天/每步变化把整个系统提示词前缀缓存全部打穿。
     return [
-      {
-        label: "data_snapshot",
-        description: "实时数据快照（每轮自动刷新）：今天日期星期、本周/上周/近7天/近30天、负荷与心率区间占比、能力基线（最佳配速/最高心率/参考训练区间）、当前活跃计划、近期主观体感/伤痛流水、合并后的最近5次训练、设备日报、数据质量。",
-        maxTokens: 1600,
-        provider: {
-          get: async () => {
-            try {
-              const [all, daily, wellnessRows, activePlan] = await Promise.all([
-                loadWorkouts(this.env, sql),
-                loadDailySummary(this.env, sql).catch(() => null),
-                loadWellness(this.env, sql, 3).catch(() => []),
-                activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
-              ]);
-              return buildSnapshot(all, Date.now(), daily || undefined, {
-                activePlan,
-                wellness: formatWellnessLines(wellnessRows),
-              });
-            } catch (e) {
-              console.error("[snapshot-fail]", e instanceof Error ? e.message : String(e));
-              return "";
-            }
-          },
-        },
-      },
       {
         label: "rules",
         description: "教练人设与数据/改库铁律，每轮必读并遵守。",
@@ -1651,6 +1807,30 @@ export class SportDbAgent extends Think<Env> {
           description: "短期教练备忘：最多 5 条带日期的近期跟进项，过期的直接删掉。",
           maxTokens: 1500,
         },
+      {
+        label: "data_snapshot",
+        description: "实时数据快照（每轮自动刷新）：今天日期星期、本周/上周/近7天/近30天/近4周跑量、负荷与心率区间占比、能力基线、当前活跃计划、近期主观体感/伤痛流水、合并后的最近5次训练（含强度标签）、体重与设备日报、数据质量。",
+        maxTokens: 1800,
+        provider: {
+          get: async () => {
+            try {
+              const [all, daily, wellnessRows, activePlan] = await Promise.all([
+                loadWorkouts(this.env, sql),
+                loadDailySummary(this.env, sql).catch(() => null),
+                loadWellness(this.env, sql, 3).catch(() => []),
+                activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
+              ]);
+              return buildSnapshot(all, Date.now(), daily || undefined, {
+                activePlan,
+                wellness: formatWellnessLines(wellnessRows),
+              });
+            } catch (e) {
+              console.error("[snapshot-fail]", e instanceof Error ? e.message : String(e));
+              return "";
+            }
+          },
+        },
+      },
     ];
   }
 
@@ -1798,7 +1978,7 @@ export class SportDbAgent extends Think<Env> {
         },
       }),
       workout_series: tool({
-        description: "单场运动的心率与步频明细（自带前后半程心率漂移与区间诊断）。resolution=sec 给秒级，默认分钟级；不传参数查最近一场。",
+        description: "单场运动的深度分段与心率/步频明细：自动附带每公里配速分段、前半/后半负配速与真 Pa:HR 有氧解耦率、区间占比及跑姿（均步频/步幅/配速极值）。默认 min 即可拿到全套分段；不传参数查最近一场。",
         inputSchema: z.object({
           date: z.string().optional().describe("北京时间日期 YYYY-MM-DD"),
           workout_id: z.string().optional().describe("场次 id，可先 query_workouts 拿到"),

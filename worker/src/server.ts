@@ -166,12 +166,13 @@ export default {
       } catch {
         return new Response("bad update", { status: 400 });
       }
-      // 内联按钮回调：零 token 直接执行待确认写入（或取消），绝不靠模型复述参数
+      // 内联按钮回调：零 token 直接执行待确认写入 / 跑后一键体感打卡，绝不靠模型复述参数
       const cb = update.callback_query;
       if (cb?.id && cb.data) {
         const cbChat = cb.message?.chat?.id;
-        const m = /^act:(ok|no):([A-Za-z0-9_-]{4,40})$/.exec(cb.data);
-        if (!cbChat || !m) {
+        const mAct = /^act:(ok|no):([A-Za-z0-9_-]{4,40})$/.exec(cb.data);
+        const mWell = /^well:(\d{4}-\d{2}-\d{2}):(\d{1,2}):([^\s:]{1,12})$/.exec(cb.data);
+        if (!cbChat || (!mAct && !mWell)) {
           await tgAnswerCallback(env, cb.id, "无效操作");
           return new Response("ok");
         }
@@ -181,10 +182,19 @@ export default {
             await tgAnswerCallback(env, cb.id, "已处理过");
             return new Response("ok-duplicate");
           }
-          const approve = m[1] === "ok";
+          if (mWell) {
+            const [, wDate, rpeStr, feel] = mWell;
+            const rpe = Number(rpeStr);
+            await tgAnswerCallback(env, cb.id, `已记下体感：${feel}`);
+            await tgClearButtons(env, cbChat, cb.message?.message_id);
+            const out = await agent.logQuickWellness(wDate, rpe, feel);
+            await tgSend(env, cbChat, out);
+            return new Response("ok");
+          }
+          const approve = mAct![1] === "ok";
           await tgAnswerCallback(env, cb.id, approve ? "正在执行..." : "已取消");
           await tgClearButtons(env, cbChat, cb.message?.message_id);
-          const out = await agent.handlePendingAction(m[2], approve);
+          const out = await agent.handlePendingAction(mAct![2], approve);
           await tgSend(env, cbChat, out);
         } catch (e) {
           await tgAnswerCallback(env, cb.id, "处理失败");

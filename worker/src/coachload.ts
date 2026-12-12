@@ -353,12 +353,225 @@ export function buildAbilityBaseline(rows: LoadRow[], now = Date.now()): string 
 export interface SeriesPoint {
   hr?: string | number;
   cadence?: string | number;
+  distance_m?: string | number;
+  offset_s?: string | number;
+  t?: string | number;
+}
+
+export interface KmSplit {
+  label: string;
+  distM: number;
+  durS: number;
+  paceSec: number;
+  avgHr: number;
+  avgCad: number;
+}
+
+export interface KmSplitAnalysis {
+  splits: KmSplit[];
+  firstHalfPaceSec?: number;
+  secondHalfPaceSec?: number;
+  firstHalfHr?: number;
+  secondHalfHr?: number;
+  paHrDecouplingPct?: number;
+  paceTrend?: string;
+}
+
+/**
+ * 从单场秒级明细（data/series_sec/YYYY/<id>.csv）计算真实每公里配速分段与 Pa:HR 有氧解耦率。
+ * 自动识别小米云端每秒 distance_m 的 0.1m（分米）或 1m 单位，避免单位错配。
+ */
+export function computeKmSplits(workout: LoadRow, seriesRows?: SeriesPoint[]): KmSplitAnalysis | null {
+  if (!Array.isArray(seriesRows) || seriesRows.length < 20) return null;
+  const rawDists = seriesRows.map((r) => {
+    const v = num(r.distance_m);
+    return v > 0 ? v : 0;
+  });
+  const rawSum = rawDists.reduce((a, b) => a + b, 0);
+  if (rawSum <= 0) return null;
+
+  const wDist = num(workout.distance_m);
+  let scale = 1;
+  if (wDist > 0) {
+    const ratio = rawSum / wDist;
+    if (ratio >= 8.5 && ratio <= 11.5) scale = wDist / rawSum; // 小米云端 0.1m（分米）增量
+    else if (ratio >= 0.85 && ratio <= 1.15) scale = wDist / rawSum; // 米增量
+    else return null;
+  } else {
+    const avgInc = rawSum / Math.max(1, rawDists.filter((d) => d > 0).length);
+    scale = avgInc > 12 ? 0.1 : 1;
+  }
+
+  const totalM = rawSum * scale;
+  if (totalM < 800) return null;
+
+  const t0 = num(seriesRows[0].t);
+  const offOf = (idx: number): number => {
+    const r = seriesRows[idx];
+    if (r.offset_s !== undefined && r.offset_s !== "") {
+      const o = Number(r.offset_s);
+      if (Number.isFinite(o) && o >= 0) return o;
+    }
+    const tv = num(r.t);
+    if (tv > 0 && t0 > 0) return Math.max(0, tv - t0);
+    return idx;
+  };
+
+  const splits: KmSplit[] = [];
+  let cumM = 0;
+  let kmIdx = 1;
+  let segStartT = offOf(0);
+  let segStartM = 0;
+  let segHrs: number[] = [];
+  let segCads: number[] = [];
+
+  // 同时按半程距离（totalM / 2）统计前后半程速度与心率，用于真 Pa:HR 解耦
+  const halfM = totalM / 2;
+  let halfCrossT = -1;
+  let halfCrossM = 0;
+  const firstHrs: number[] = [];
+  const secondHrs: number[] = [];
+
+  for (let i = 0; i < seriesRows.length; i++) {
+    const d = rawDists[i] * scale;
+    const prevCum = cumM;
+    cumM += d;
+    const curT = offOf(i);
+    const hr = num(seriesRows[i].hr);
+    const cad = num(seriesRows[i].cadence);
+
+    if (hr > 0) {
+      segHrs.push(hr);
+      if (cumM <= halfM) firstHrs.push(hr);
+      else secondHrs.push(hr);
+    }
+    if (cad > 0) segCads.push(cad);
+
+    if (halfCrossT < 0 && cumM >= halfM) {
+      halfCrossT = curT;
+      halfCrossM = cumM;
+    }
+
+    while (cumM >= kmIdx * 1000) {
+      const targetM = kmIdx * 1000;
+      const dt = Math.max(1, curT - segStartT);
+      const segDist = Math.max(1, targetM - segStartM);
+      const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
+      splits.push({
+        label: `${kmIdx}K`,
+        distM: Math.round(segDist),
+        durS: Math.round(dt),
+        paceSec: dt / (segDist / 1000),
+        avgHr: avg(segHrs),
+        avgCad: avg(segCads),
+      });
+      kmIdx++;
+      segStartT = curT;
+      segStartM = targetM;
+      segHrs = [];
+      segCads = [];
+      if (prevCum >= targetM) break;
+    }
+  }
+
+  // 尾段余距 >= 200m 且用时 >= 20s 才保留，避免最后几米噪声
+  const endT = offOf(seriesRows.length - 1);
+  const remM = cumM - segStartM;
+  const remDt = endT - segStartT;
+  if (remM >= 200 && remDt >= 20) {
+    const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
+    splits.push({
+      label: `尾段${(remM / 1000).toFixed(2)}K`,
+      distM: Math.round(remM),
+      durS: Math.round(remDt),
+      paceSec: remDt / (remM / 1000),
+      avgHr: avg(segHrs),
+      avgCad: avg(segCads),
+    });
+  }
+
+  if (!splits.length) return null;
+
+  const out: KmSplitAnalysis = { splits };
+  const startT0 = offOf(0);
+  if (totalM >= 2000 && halfCrossT > startT0 && endT > halfCrossT && firstHrs.length >= 10 && secondHrs.length >= 10) {
+    const dt1 = halfCrossT - startT0;
+    const dt2 = endT - halfCrossT;
+    const d1 = halfCrossM;
+    const d2 = totalM - halfCrossM;
+    if (d1 > 0 && d2 > 0 && dt1 > 0 && dt2 > 0) {
+      const p1 = dt1 / (d1 / 1000);
+      const p2 = dt2 / (d2 / 1000);
+      const hr1 = firstHrs.reduce((a, b) => a + b, 0) / firstHrs.length;
+      const hr2 = secondHrs.reduce((a, b) => a + b, 0) / secondHrs.length;
+      const ef1 = (d1 / dt1) / hr1;
+      const ef2 = (d2 / dt2) / hr2;
+      const decPct = ef1 > 0 ? ((ef1 - ef2) / ef1) * 100 : 0;
+      const paceDiff = p2 - p1; // 负值=后半更快（负配速）
+      out.firstHalfPaceSec = p1;
+      out.secondHalfPaceSec = p2;
+      out.firstHalfHr = Math.round(hr1);
+      out.secondHalfHr = Math.round(hr2);
+      out.paHrDecouplingPct = Math.round(decPct * 10) / 10;
+      if (paceDiff <= -3) out.paceTrend = `负配速（后半快 ${Math.abs(Math.round(paceDiff))} 秒/km）`;
+      else if (paceDiff >= 5) out.paceTrend = `正配速掉速（后半慢 ${Math.round(paceDiff)} 秒/km）`;
+      else out.paceTrend = `匀速（前后差 ${Math.abs(Math.round(paceDiff))} 秒/km）`;
+    }
+  }
+  return out;
+}
+
+/** 把每公里分段格式化成紧凑文本块（供 workout_series 工具直接展示给模型）。 */
+export function formatKmSplitsBlock(workout: LoadRow, seriesRows?: SeriesPoint[]): string {
+  const res = computeKmSplits(workout, seriesRows);
+  if (!res || !res.splits.length) return "";
+  const lines = res.splits.map((s) =>
+    `  ${s.label.padEnd(4)} ${fmtPaceSec(s.paceSec)}/km`
+    + `${s.avgHr ? `  HR${s.avgHr}` : ""}`
+    + `${s.avgCad ? `  ${s.avgCad}spm` : ""}`,
+  );
+  return lines.join("\n");
+}
+
+/** 从单场记录及 value_json 提取跑姿与配速极值（均步频、峰值步频、均步幅、最快~最慢配速）。 */
+export function runningFormMetrics(workout: LoadRow): string {
+  const dist = num(workout.distance_m);
+  const dur = num(workout.duration_s);
+  const steps = num(workout.steps);
+  let vj: Record<string, unknown> = {};
+  try { vj = workout.value_json ? JSON.parse(workout.value_json) as Record<string, unknown> : {}; } catch { vj = {}; }
+
+  const rawCad = num(workout.cadence);
+  const calcCad = steps > 0 && dur >= 60 ? Math.round(steps / (dur / 60)) : 0;
+  const avgCad = rawCad >= 120 && rawCad <= 220 ? Math.round(rawCad) : (calcCad >= 120 && calcCad <= 220 ? calcCad : 0);
+  const maxCad = num(vj.max_cadence);
+
+  const rawStride = num(workout.avg_stride);
+  const calcStride = dist > 0 && steps > 0 ? dist / steps : 0;
+  const avgStride = rawStride >= 0.5 && rawStride <= 2.5 ? rawStride : (calcStride >= 0.5 && calcStride <= 2.5 ? calcStride : 0);
+
+  const pA = num(vj.max_pace);
+  const pB = num(vj.min_pace);
+  const validPaces = [pA, pB].filter((p) => p >= 120 && p <= 900);
+  const fastPace = validPaces.length ? Math.min(...validPaces) : 0;
+  const slowPace = validPaces.length >= 2 ? Math.max(...validPaces) : 0;
+
+  const bits: string[] = [];
+  if (avgCad > 0) {
+    bits.push(`均步频 ${avgCad} spm${maxCad >= 130 && maxCad <= 240 ? `（峰值 ${Math.round(maxCad)}）` : ""}`);
+  }
+  if (avgStride > 0) bits.push(`均步幅 ${avgStride.toFixed(2)}m`);
+  if (fastPace > 0 && slowPace > fastPace + 3) {
+    bits.push(`配速极值 ${fmtPaceSec(fastPace)}~${fmtPaceSec(slowPace)}/km`);
+  }
+  return bits.length ? `跑姿：${bits.join("，")}` : "";
 }
 
 /**
  * 单场训练解耦与区间诊断（纯函数）：
  * - 从 workout.value_json 汇总本场 Z1-2 / Z3 / Z4-5 分钟与占比；
- * - 若传入分钟/秒级序列（>=6 个有效心率点），对比前半程与后半程心率漂移及步频变化。
+ * - 若有逐秒 distance_m，优先算真实前后半程配速差 + Pa:HR 有氧解耦（EF=速度/心率），避免把负配速提速误判成漂移；
+ * - 否则回退到前后半程纯心率对比，并附起跑急冲、尾段峰值、步频与跑姿摘要。
  */
 export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[]): string {
   const bits: string[] = [];
@@ -374,6 +587,18 @@ export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[
     );
   }
 
+  const splitRes = computeKmSplits(workout, seriesRows);
+  if (splitRes?.firstHalfPaceSec && splitRes.secondHalfPaceSec && splitRes.firstHalfHr && splitRes.secondHalfHr) {
+    const dec = splitRes.paHrDecouplingPct ?? 0;
+    const sign = dec >= 0 ? "+" : "";
+    const evalTag = Math.abs(dec) <= 5 ? "有氧效率稳" : dec > 5 ? "后半程有氧效率下降" : "后半程效率反而提升";
+    bits.push(
+      `前后半程：${fmtPaceSec(splitRes.firstHalfPaceSec)}/km(HR${splitRes.firstHalfHr}) → `
+      + `${fmtPaceSec(splitRes.secondHalfPaceSec)}/km(HR${splitRes.secondHalfHr})，`
+      + `${splitRes.paceTrend}；真 Pa:HR 解耦 ${sign}${dec.toFixed(1)}%（${evalTag}）`,
+    );
+  }
+
   if (Array.isArray(seriesRows) && seriesRows.length >= 6) {
     const hrs = seriesRows.map((r) => num(r.hr)).filter((n) => n > 0);
     if (hrs.length >= 6) {
@@ -381,23 +606,27 @@ export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[
       const avg = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
       const h1 = avg(hrs.slice(0, mid));
       const h2 = avg(hrs.slice(mid));
-      const diff = h2 - h1;
-      const diffPct = h1 > 0 ? (diff / h1) * 100 : 0;
-      const sign = diff >= 0 ? "+" : "";
-      bits.push(
-        `前后半程心率：${Math.round(h1)} → ${Math.round(h2)} bpm（${sign}${Math.round(diff)} / ${sign}${diffPct.toFixed(1)}%）`,
-      );
-      // 热身/起跑急冲检测：分钟级/秒级里看前 10%（或前 3 个点）是否直接顶到高心率
+      if (!splitRes?.firstHalfPaceSec) {
+        const diff = h2 - h1;
+        const diffPct = h1 > 0 ? (diff / h1) * 100 : 0;
+        const sign = diff >= 0 ? "+" : "";
+        bits.push(
+          `前后半程心率：${Math.round(h1)} → ${Math.round(h2)} bpm（${sign}${Math.round(diff)} / ${sign}${diffPct.toFixed(1)}%，无逐秒距离仅供参考）`,
+        );
+      }
+      // 热身/起跑急冲检测：分钟级看前 3 分钟，秒级看前 180 秒（60~180s）
       if (hrs.length >= 8) {
-        const earlySlice = hrs.slice(1, Math.min(4, hrs.length));
-        const earlyMax = Math.max(...earlySlice);
+        const isSec = hrs.length >= 120;
+        const earlySlice = isSec ? hrs.slice(60, Math.min(180, hrs.length)) : hrs.slice(1, Math.min(4, hrs.length));
+        const earlyMax = earlySlice.length ? Math.max(...earlySlice) : 0;
         const peak = Math.max(...hrs);
         const peakIdx = hrs.lastIndexOf(peak);
         if (earlyMax >= 165 && earlyMax >= h1 - 2) {
-          bits.push(`起跑前段心率即达 ${Math.round(earlyMax)} bpm（起跑偏急/热身偏少）`);
+          bits.push(`起跑前3分钟心率即达 ${Math.round(earlyMax)} bpm（起跑偏急/热身偏少）`);
         }
         if (peak >= 175 && peakIdx >= Math.floor(hrs.length * 0.7)) {
-          bits.push(`后段峰值心率 ${Math.round(peak)} bpm（第 ${peakIdx + 1}/${hrs.length} 段）`);
+          const where = isSec ? `第 ${Math.round((peakIdx + 1) / 60)} 分钟` : `第 ${peakIdx + 1}/${hrs.length} 段`;
+          bits.push(`后段峰值心率 ${Math.round(peak)} bpm（${where}）`);
         }
       }
     }
@@ -412,6 +641,10 @@ export function analyzeRunDecoupling(workout: LoadRow, seriesRows?: SeriesPoint[
       }
     }
   }
+
+  const form = runningFormMetrics(workout);
+  if (form) bits.push(form);
+
   return bits.join("；");
 }
 
@@ -519,7 +752,10 @@ export function buildTrainingDiagnosis(rows: LoadRow[], days = 30, now = Date.no
       const pace = km > 0 && dur > 0 ? ` ${fmtPaceSec(dur / km)}/km` : "";
       const hr = num(r.avg_hr) ? ` HR${Math.round(num(r.avg_hr))}` : "";
       const tag = sessionIntensityTag(r, maxHr);
-      lines.push(`  · ${bjDateOf(r)} ${km.toFixed(2)}km${dur ? ` ${Math.round(dur / 60)}分` : ""}${pace}${hr}${tag ? ` ${tag}` : ""}`);
+      const steps = num(r.steps);
+      const cad = num(r.cadence) || (steps > 0 && dur >= 60 ? Math.round(steps / (dur / 60)) : 0);
+      const cadTxt = cad >= 120 && cad <= 220 ? ` ${cad}spm` : "";
+      lines.push(`  · ${bjDateOf(r)} ${km.toFixed(2)}km${dur ? ` ${Math.round(dur / 60)}分` : ""}${pace}${hr}${cadTxt}${tag ? ` ${tag}` : ""}`);
     }
   }
   return lines.join("\n");

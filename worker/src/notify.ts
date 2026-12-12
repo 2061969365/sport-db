@@ -125,6 +125,19 @@ export function buildConfirmMarkup(actions: Array<{ id: string; label?: string }
   };
 }
 
+/** 生成跑后一键体感打卡按钮（点击 0 token 写入 data/wellness.csv）。 */
+export function buildWellnessMarkup(date: string): Record<string, unknown> | undefined {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+  return {
+    inline_keyboard: [[
+      { text: "😌 轻松", callback_data: `well:${date}:3:轻松` },
+      { text: "🙂 适中", callback_data: `well:${date}:5:适中` },
+      { text: "😮‍💨 偏累", callback_data: `well:${date}:7:偏累` },
+      { text: "🥵 很顶", callback_data: `well:${date}:9:很顶` },
+    ]],
+  };
+}
+
 export async function tgSend(
   env: Env, chatId: number | string, text: string, opts?: TgSendOptions,
 ): Promise<boolean> {
@@ -196,6 +209,70 @@ export async function tgClearButtons(env: Env, chatId: number | string, messageI
     message_id: messageId,
     reply_markup: { inline_keyboard: [] },
   }).catch(() => null);
+}
+
+/** 发送一条短消息并返回 message_id（用于长思考进度占位，出结果后原地编辑替换）。 */
+export async function tgSendReturnId(
+  env: Env, chatId: number | string, text: string,
+): Promise<number | null> {
+  if (!env.TG_BOT_TOKEN) return null;
+  const r = await tgApi(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+    disable_notification: true,
+  }).catch(() => null);
+  if (!r || !r.ok) return null;
+  try {
+    const j = await r.json() as { ok?: boolean; result?: { message_id?: number } };
+    return j?.ok && typeof j.result?.message_id === "number" ? j.result.message_id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 原地编辑 Telegram 消息（默认 HTML，实体解析 400 自动降级纯文本），用于进度占位无缝替换成最终回复。 */
+export async function tgEditMessage(
+  env: Env, chatId: number | string, messageId: number, text: string, opts?: TgSendOptions,
+): Promise<boolean> {
+  if (!env.TG_BOT_TOKEN || !messageId) return false;
+  let useHtml = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const payload = useHtml
+      ? {
+        chat_id: chatId,
+        message_id: messageId,
+        text: mdToTgHtml(text),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        ...(opts?.replyMarkup ? { reply_markup: opts.replyMarkup } : {}),
+      }
+      : {
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        disable_web_page_preview: true,
+        ...(opts?.replyMarkup ? { reply_markup: opts.replyMarkup } : {}),
+      };
+    const r = await tgApi(env, "editMessageText", payload).catch(() => null);
+    if (r && r.ok) return true;
+    const body = r ? await r.text().catch(() => "") : "";
+    if (r?.status === 400 && /message is not modified/i.test(body)) return true;
+    if (r?.status === 400 && useHtml && /can't parse entities|parse/i.test(body)) {
+      useHtml = false;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+/** 删除占位消息（当最终回复过长需分片发送或原地编辑失败时清理）。 */
+export async function tgDeleteMessage(
+  env: Env, chatId: number | string, messageId?: number,
+): Promise<void> {
+  if (!env.TG_BOT_TOKEN || !messageId) return;
+  await tgApi(env, "deleteMessage", { chat_id: chatId, message_id: messageId }).catch(() => null);
 }
 
 /** 注册 Telegram 快捷命令菜单（幂等，由 TG DO 首次唤醒时调用）。 */

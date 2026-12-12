@@ -1,7 +1,7 @@
 // GitHub 即数据库：Contents API 读写 + CSV + 三工具的数据层。
 // 口径与旧 worker.js 一致：分项（跑步/骑行/步行…）、距离加权配速、CRLF 保留、sha 冲突重试。
 import type { Env } from "./env";
-import { analyzeRunDecoupling } from "./coachload.ts";
+import { analyzeRunDecoupling, formatKmSplitsBlock } from "./coachload.ts";
 
 export const RUN_TYPES = ["outdoor_running", "indoor_running", "outdoor_run_class"];
 
@@ -324,7 +324,10 @@ export async function loadDailySummary(
   sleep7AvgMin?: number; sleepDays7?: number;
   rhrLast?: number; rhr7Avg?: number; rhrDate?: string;
   stepsDate?: string; stepsLast?: number; steps7Avg?: number;
-  caloriesLast?: number; hrDayAvg?: number; stressLast?: number;
+  caloriesDate?: string; caloriesLast?: number;
+  hrDayDate?: string; hrDayAvg?: number;
+  stressDate?: string; stressLast?: number;
+  weightDate?: string; weightLast?: number; bmiLast?: number; weightDeltaKg?: number;
 } | null> {
   const today = new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
   const year = Number(today.slice(0, 4));
@@ -343,6 +346,7 @@ export async function loadDailySummary(
   const cals = new Map<string, number>();
   const dayHr = new Map<string, number>();
   const stress = new Map<string, number>();
+  const weights = new Map<string, { kg: number; bmi?: number }>();
   for (const text of csvTexts) {
     for (const r of parseCSV(text)) {
     const date = r.date || "";
@@ -368,10 +372,16 @@ export async function loadDailySummary(
     } else if (r.key === "stress") {
       const n = Number(v.avg_stress);
       if (n > 0) stress.set(date, n);
+    } else if (r.key === "weight") {
+      const kg = Number(v.weight);
+      const bmi = Number(v.bmi);
+      if (kg >= 25 && kg <= 250) {
+        weights.set(date, { kg, ...(bmi >= 10 && bmi <= 60 ? { bmi } : {}) });
+      }
     }
     }
   }
-  if (!sleeps.size && !rhrs.size && !steps.size && !cals.size && !dayHr.size && !stress.size) return null;
+  if (!sleeps.size && !rhrs.size && !steps.size && !cals.size && !dayHr.size && !stress.size && !weights.size) return null;
 
   const pick = <T>(m: Map<string, T>): [string, T] | null => {
     const keys = [...m.keys()].sort();
@@ -388,6 +398,15 @@ export async function loadDailySummary(
   const lastCals = pick(cals);
   const lastHr = pick(dayHr);
   const lastStress = pick(stress);
+  const lastWeight = pick(weights);
+  let weightDeltaKg: number | undefined;
+  if (lastWeight && weights.size >= 2) {
+    const wKeys = [...weights.keys()].sort();
+    const first = weights.get(wKeys[0]);
+    if (first && wKeys[0] !== lastWeight[0]) {
+      weightDeltaKg = Math.round((lastWeight[1].kg - first.kg) * 10) / 10;
+    }
+  }
   const sleepDays7 = [...sleeps.keys()].filter((d) => d >= shiftDate(today, -6) && d <= today).length;
   return {
     sleepDate: lastSleep?.[0],
@@ -401,9 +420,16 @@ export async function loadDailySummary(
     stepsDate: lastSteps?.[0],
     stepsLast: lastSteps?.[1],
     steps7Avg: avgOf(steps, (v) => v, 7),
+    caloriesDate: lastCals?.[0],
     caloriesLast: lastCals?.[1],
+    hrDayDate: lastHr?.[0],
     hrDayAvg: lastHr?.[1],
+    stressDate: lastStress?.[0],
     stressLast: lastStress?.[1],
+    weightDate: lastWeight?.[0],
+    weightLast: lastWeight?.[1].kg,
+    bmiLast: lastWeight?.[1].bmi,
+    weightDeltaKg,
   };
 }
 
@@ -1298,8 +1324,10 @@ export async function toolWorkoutSeries(
       const cads = rows.map((r) => Number(r.cadence)).filter((n) => n > 0);
       const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
       const diag = analyzeRunDecoupling(w, rows);
+      const splitsBlock = formatKmSplitsBlock(w, rows);
       out.push(`${w.date} ${w.id}：${rows.length} 秒样本，均心率 ${avg(hrs)}，最高 ${hrs.length ? Math.max(...hrs) : 0}，均步频 ${avg(cads) || "无"} spm（每 ${step} 秒取一行）`);
       if (diag) out.push(`  诊断：${diag}`);
+      if (splitsBlock) out.push(`  每公里分段（来自逐秒距离）：\n${splitsBlock}`);
       for (let i = 0; i < rows.length; i += step) {
         const r = rows[i];
         const t = Number(r.t) + 8 * 3600;
@@ -1338,14 +1366,32 @@ export async function toolWorkoutSeries(
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k)!.push(r);
   }
+  // 顺手加载对应年份的 workouts 行，好把每场心率区间/跑姿以及逐秒每公里分段一并补全（即使默认 min 模式也能拿到真 Pa:HR 与 km splits）
+  const wkById = new Map<string, Record<string, string>>();
+  if (usedYear) {
+    const wg = await cachedGetFile(env, sql, `data/workouts/${usedYear}.csv`).catch(() => null);
+    if (wg?.text) {
+      for (const r of parseCSV(wg.text)) {
+        if (r.id) wkById.set(r.id, r);
+      }
+    }
+  }
   const out: string[] = [];
   for (const [k, arr] of groups) {
     const hrs = arr.map((r) => Number(r.hr)).filter((n) => n > 0);
     const cads = arr.map((r) => Number(r.cadence)).filter((n) => n > 0);
     const avg = (a: number[]) => (a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0);
-    const diag = analyzeRunDecoupling({}, arr);
+    const wRow = wkById.get(k) || {};
+    let secRows: Record<string, string>[] | undefined;
+    if (usedYear && k) {
+      const sg = await cachedGetFile(env, sql, `data/series_sec/${usedYear}/${k}.csv`).catch(() => null);
+      if (sg?.text) secRows = parseCSV(sg.text);
+    }
+    const diag = analyzeRunDecoupling(wRow, secRows?.length ? secRows : arr);
+    const splitsBlock = secRows?.length ? formatKmSplitsBlock(wRow, secRows) : "";
     out.push(`${arr[0].date} 场次 ${k}：${arr.length} 个分钟点，均心率 ${avg(hrs)}，最高 ${hrs.length ? Math.max(...hrs) : 0}，均步频 ${avg(cads)} spm`);
     if (diag) out.push(`  诊断：${diag}`);
+    if (splitsBlock) out.push(`  每公里分段（来自逐秒距离）：\n${splitsBlock}`);
     for (const r of arr.slice(0, limit)) {
       out.push(`  ${r.t_beijing}  ${r.hr ? r.hr + " bpm" : "—"}  ${r.cadence ? r.cadence + " spm" : "—"}`);
     }

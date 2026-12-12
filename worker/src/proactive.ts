@@ -76,13 +76,21 @@ export interface DailySummary {
   rhr7Avg?: number;
   /** 静息心率对应的日期（YYYY-MM-DD）；超过 7 天就不显示，避免拿旧值当现状 */
   rhrDate?: string;
-  /** 最近一次压力均值 */
+  /** 最近一次压力均值及其日期（超过 7 天不展示，避免把几月前的旧值当今天状态） */
+  stressDate?: string;
   stressLast?: number;
   stepsDate?: string;
   stepsLast?: number;
   steps7Avg?: number;
+  caloriesDate?: string;
   caloriesLast?: number;
+  hrDayDate?: string;
   hrDayAvg?: number;
+  /** 体重与 BMI（来自 daily_report / weight） */
+  weightDate?: string;
+  weightLast?: number;
+  bmiLast?: number;
+  weightDeltaKg?: number;
 }
 
 /** 本周一（北京时间今天所在周的周一） */
@@ -163,13 +171,37 @@ export function buildSnapshot(
     body.push(`静息心率 ${daily.rhrLast}（${rhrDate}`
       + `${daily.rhr7Avg ? `，7 日均 ${Math.round(daily.rhr7Avg)}` : ""}）`);
   }
-  if (daily?.stressLast != null) body.push(`压力均值 ${daily.stressLast}`);
+  // 压力：必须 7 天内才显示，防止数月前的陈旧记录误导判断。
+  const stressAge = daily?.stressDate && /^\d{4}-\d{2}-\d{2}$/.test(daily.stressDate)
+    ? diffDays(today, daily.stressDate)
+    : (daily?.stressDate === undefined ? 0 : Infinity);
+  if (daily?.stressLast != null && stressAge >= 0 && stressAge <= 7) {
+    body.push(`压力均值 ${daily.stressLast}${daily.stressDate && daily.stressDate !== today ? `（${daily.stressDate}）` : ""}`);
+  }
   if (daily?.stepsLast) {
     const when = daily.stepsDate === today ? "今天" : (daily.stepsDate || "最近");
     body.push(`${when}步数 ${daily.stepsLast}${daily.steps7Avg ? `（7 日均 ${Math.round(daily.steps7Avg)}）` : ""}`);
   }
-  if (daily?.caloriesLast) body.push(`活动消耗 ${daily.caloriesLast} kcal`);
-  if (daily?.hrDayAvg) body.push(`日均心率 ${daily.hrDayAvg}`);
+  const calAge = daily?.caloriesDate && /^\d{4}-\d{2}-\d{2}$/.test(daily.caloriesDate)
+    ? diffDays(today, daily.caloriesDate)
+    : (daily?.caloriesDate === undefined ? 0 : Infinity);
+  if (daily?.caloriesLast && calAge >= 0 && calAge <= 3) body.push(`活动消耗 ${daily.caloriesLast} kcal`);
+  // 日均心率 > 105 通常是仅运动时佩戴手环造成的失真，不作为日常心率展示。
+  const hrDayAge = daily?.hrDayDate && /^\d{4}-\d{2}-\d{2}$/.test(daily.hrDayDate)
+    ? diffDays(today, daily.hrDayDate)
+    : (daily?.hrDayDate === undefined ? 0 : Infinity);
+  if (daily?.hrDayAvg && daily.hrDayAvg <= 105 && hrDayAge >= 0 && hrDayAge <= 3) {
+    body.push(`日均心率 ${daily.hrDayAvg}`);
+  }
+  if (daily?.weightLast) {
+    const bmiPart = daily.bmiLast ? `BMI ${daily.bmiLast}` : "";
+    const datePart = daily.weightDate || "";
+    const deltaPart = daily.weightDeltaKg != null && Math.abs(daily.weightDeltaKg) >= 0.2
+      ? `年内 ${daily.weightDeltaKg > 0 ? "+" : ""}${daily.weightDeltaKg}kg`
+      : "";
+    const detail = [bmiPart, datePart, deltaPart].filter(Boolean).join("，");
+    body.push(`体重 ${daily.weightLast}kg${detail ? `（${detail}）` : ""}`);
+  }
   if (body.length) out.push(`身体状态：${body.join("；")}`);
 
   const load = computeLoad(dated, now);
