@@ -279,6 +279,7 @@ export async function tgDeleteMessage(
 export async function tgSetCommands(env: Env): Promise<boolean> {
   if (!env.TG_BOT_TOKEN) return false;
   const commands = [
+    { command: "today", description: "0 token 秒看今日计划、倒计时与本周跑量" },
     { command: "profile", description: "查看当前跑者档案与教练备忘" },
     { command: "status", description: "查看上下文水位与近7天用量" },
     { command: "new", description: "清空当前对话（保留长期档案）" },

@@ -123,6 +123,52 @@ export function isRecoveryProfile(profileText: string): boolean {
   return /伤停|恢复|交叉训练/.test(m[1]);
 }
 
+export interface RaceGoal {
+  date: string;
+  daysLeft: number;
+  label: string;
+}
+
+/**
+ * 从 user_profile.md 的「## 当前目标与状态」分区提取明确的未来目标日期（YYYY-MM-DD），
+ * 绝不误读伤病史或实测心率里的历史日期。
+ */
+export function extractRaceGoals(profileText: string, today: string): RaceGoal[] {
+  const src = String(profileText || "");
+  if (!src || !/^\d{4}-\d{2}-\d{2}$/.test(today)) return [];
+  const secStart = src.indexOf("## 当前目标与状态");
+  if (secStart < 0) return [];
+  const rest = src.slice(secStart + "## 当前目标与状态".length);
+  const nextSec = rest.search(/\r?\n##\s+/);
+  const section = nextSec >= 0 ? rest.slice(0, nextSec) : rest;
+
+  const todayMs = Date.parse(`${today}T12:00:00+08:00`);
+  const byDate = new Map<string, RaceGoal>();
+  for (const rawLine of section.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /待确认|未设定|无明确目标/.test(line)) continue;
+    const dm = /(\d{4}-\d{2}-\d{2})/.exec(line);
+    if (!dm) continue;
+    const date = dm[1];
+    const targetMs = Date.parse(`${date}T12:00:00+08:00`);
+    if (!Number.isFinite(targetMs)) continue;
+    const daysLeft = Math.round((targetMs - todayMs) / 864e5);
+    if (daysLeft < 0) continue;
+    const isGoalLine = /训练目标与日期/.test(line);
+    const cleaned = line
+      .replace(/^[-*•]\s*/, "")
+      .replace(/^[^：:]+[：:]\s*/, "")
+      .replace(date, "")
+      .replace(/[（(]\s*[，,、]?\s*[）)]/g, "")
+      .replace(/^[，,、\s—-]+|[，,、\s—-]+$/g, "")
+      .trim() || "目标赛事";
+    if (!byDate.has(date) || isGoalLine) {
+      byDate.set(date, { date, daysLeft, label: cleaned.slice(0, 60) });
+    }
+  }
+  return [...byDate.values()].sort((a, b) => a.daysLeft - b.daysLeft);
+}
+
 export const PROFILE_PATH = "profile/user_profile.md";
 export const NOTES_PATH = "profile/coaching_notes.md";
 

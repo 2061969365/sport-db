@@ -16,9 +16,15 @@ import {
 import { pickReasoningEffort, type ReasoningEffort } from "./effort";
 import { injectTurnReasoning, stripTurnReasoning, tapSseStream } from "./reasoning";
 import { isPaused } from "./pause";
-import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from "./proactive";
+import {
+  analyzeSignals, bjHour, bjMonday, buildSnapshot, bjToday, formatTodayCard,
+  pickRaceEveGoal, shouldSendWeeklyRecap, shouldStaySilent,
+} from "./proactive";
 import { analyzeRunDecoupling, buildTrainingDiagnosis, formatKmSplitsBlock } from "./coachload";
-import { activePlanSnapshot, listPlans, normalizePlan, planPath, planProgress, planSignals, readPlan, writePlan } from "./plan";
+import {
+  activePlanSnapshot, listPlans, normalizePlan, pickActivePlan, planPath, planProgress,
+  planSignals, readPlan, reconcilePlanWithWorkouts, syncActivePlanWithWorkouts, writePlan,
+} from "./plan";
 import { extractUsage, formatUsage, type DayMetric } from "./metrics";
 import { gatewayError, nonStreamToSse, sseFromResponse, sseText, type ChatCompletionLike } from "./gateway";
 import { countImageParts, hasImagePart, hasRecentImageMarker, injectImageParts } from "./imageparts";
@@ -35,7 +41,7 @@ import {
 } from "./state";
 import {
   NOTES_PATH, NOTES_SEED, PROFILE_PATH, PROFILE_SEED,
-  isRecoveryProfile, profileShared, repoProfileProvider,
+  extractRaceGoals, isRecoveryProfile, profileShared, repoProfileProvider,
 } from "./profile";
 import { toolFetchUrl, toolWeather, toolWebSearch } from "./web";
 import {
@@ -357,14 +363,14 @@ export class SportDbAgent extends Think<Env> {
     if (!isPaused(this.env) && (this.name.startsWith("tg-") || this.name.startsWith("fs-"))) {
       await this.scheduleEvery(900, "visionRetry", { v: 1 }).catch(() => null);
     }
-    // 幂等注册 Telegram 快捷命令菜单（按版本键只执行一次）
+    // 幂等注册 Telegram 快捷命令菜单（按版本键只执行一次，v2 新增 /today）
     if (this.name.startsWith("tg-") && this.env.TG_BOT_TOKEN) {
       try {
         this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
-        const seen = this.sql`SELECT v FROM bot_meta WHERE k = 'tg_commands_v1'` as { v?: string }[];
+        const seen = this.sql`SELECT v FROM bot_meta WHERE k = 'tg_commands_v2'` as { v?: string }[];
         if (!seen.length) {
           const ok = await tgSetCommands(this.env).catch(() => false);
-          if (ok) this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('tg_commands_v1', '1')`;
+          if (ok) this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('tg_commands_v2', '1')`;
         }
       } catch { /* 菜单注册失败不影响主流程 */ }
     }
@@ -1176,33 +1182,43 @@ export class SportDbAgent extends Think<Env> {
     }
   }
 
-  /** 把主动/后台消息推到当前记录的回复通道，并写入 pwa_reply 供网页端查看。 */
-  private async pushChannelMessage(body: string, opts?: TgSendOptions): Promise<string> {
+  /** 把主动/后台消息推到当前记录的回复通道，并写入 pwa_reply 供网页端查看。返回是否真实送达主通道。 */
+  private async pushChannelMessage(body: string, opts?: TgSendOptions): Promise<boolean> {
     const { channel, chatId } = this.currentReplyTarget();
-    if (channel === "tg" && chatId) await tgSend(this.env, chatId, body, opts);
+    let ok = true;
+    if (channel === "tg" && chatId) ok = await tgSend(this.env, chatId, body, opts).catch(() => false);
     else if (channel === "feishu" && chatId) await feishuSend(this.env, chatId, body);
     this.sql`CREATE TABLE IF NOT EXISTS pwa_reply (slot TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
     this.sql`INSERT OR REPLACE INTO pwa_reply(slot, text, at) VALUES ('latest', ${body}, ${Date.now()})`;
-    return channel;
+    return ok;
   }
 
-  /** 记录最近已自动复盘过的运动 id，避免定时同步与手动刷新重复推送。 */
-  private setLastReviewedWorkoutId(id: string): void {
-    if (!id) return;
+  /** 通用 bot_meta 读写，用于去重标记（最近复盘运动、周复盘、赛前提醒）。 */
+  private setBotMeta(key: string, val: string): void {
+    if (!key || !val) return;
     try {
       this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
-      this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('last_reviewed_workout_id', ${id})`;
+      this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES (${key}, ${val})`;
     } catch { /* 忽略 */ }
   }
 
-  private getLastReviewedWorkoutId(): string {
+  private getBotMeta(key: string): string {
     try {
       this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
-      const rows = this.sql`SELECT v FROM bot_meta WHERE k = 'last_reviewed_workout_id'` as { v?: string }[];
+      const rows = this.sql`SELECT v FROM bot_meta WHERE k = ${key}` as { v?: string }[];
       return rows[0]?.v || "";
     } catch {
       return "";
     }
+  }
+
+  /** 记录最近已自动复盘过的运动 id，避免定时同步与手动刷新重复推送。 */
+  private setLastReviewedWorkoutId(id: string): void {
+    this.setBotMeta("last_reviewed_workout_id", id);
+  }
+
+  private getLastReviewedWorkoutId(): string {
+    return this.getBotMeta("last_reviewed_workout_id");
   }
 
   /**
@@ -1225,16 +1241,110 @@ export class SportDbAgent extends Think<Env> {
         console.log(`[proactive-skip quiet-hour=${hour}]`);
         return `quiet-hour(${hour})`;
       }
+      // 注意：sql 必须是箭头闭包、以方法形式调 this.sql（bind/摘出来都会丢 ctx）
+      const sql = this.sqlFn();
+      const today = bjToday();
+      const all = await loadWorkouts(this.env, sql);
+      await syncActivePlanWithWorkouts(this.env, all, today, sql).catch(() => null);
+
+      let prof = "";
+      try {
+        prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get() || "");
+      } catch { /* 没画像就算了 */ }
+      let coaching = "";
+      try {
+        coaching = String(await repoProfileProvider(this.env, NOTES_PATH, sql, NOTES_SEED).get() || "");
+      } catch { /* 没备注就算了 */ }
+
+      // 赛前 1 天自动提醒（独立去重，不被早间跑后短评的 12h 冷却误伤）
+      const goals = extractRaceGoals(prof, today);
+      const eveGoal = pickRaceEveGoal(goals, Date.now(), this.getBotMeta("last_race_eve"));
+      if (eveGoal) {
+        try {
+          const [cfg, daily, wellnessRows, activePlan] = await Promise.all([
+            this.currentCfg().catch(() => undefined),
+            loadDailySummary(this.env, sql).catch(() => null),
+            loadWellness(this.env, sql, 3).catch(() => []),
+            activePlanSnapshot(this.env, sql, today, all).catch(() => ""),
+          ]);
+          const history = await this.recentDialogue(6);
+          const extraBits = [
+            prof ? `跑者画像：\n${prof}` : "",
+            coaching ? `短期教练备忘：\n${coaching}` : "",
+          ].filter(Boolean).join("\n\n");
+          const eveMsg = await composeCoachNote(
+            this.env,
+            cfg,
+            `明天（${eveGoal.date}）就是目标赛事：${eveGoal.label}。请用 3-4 句微信口吻发一条赛前晚间提醒：交代热身、起跑压速/分段策略和伤病保护底线。`,
+            buildSnapshot(all, Date.now(), daily || undefined, {
+              activePlan,
+              wellness: formatWellnessLines(wellnessRows),
+            }),
+            extraBits,
+            history,
+          ).catch(() => "");
+          if (eveMsg && !shouldStaySilent(eveMsg)) {
+            const body = `🏁 ${eveMsg}`;
+            if (await this.pushChannelMessage(body)) {
+              await this.rememberSpoken(body);
+              this.setBotMeta("last_race_eve", `race-eve-${eveGoal.date}`);
+              this.sql`INSERT OR REPLACE INTO proactive_log(id, text, at) VALUES (${`race-eve-${eveGoal.date}-${Date.now()}`}, ${body}, ${Date.now()})`;
+              console.log(`[proactive-race-eve-sent] ${eveGoal.date}`);
+              return `sent-race-eve: ${eveGoal.date}`;
+            }
+          }
+        } catch (e) {
+          console.error("[proactive-race-eve-fail]", e instanceof Error ? e.message : String(e));
+        }
+      }
+
+      // 周日傍晚真人周复盘（15:00~22:00，每周一次，独立去重不被 12h 冷却拦截）
+      const thisMon = bjMonday();
+      if (shouldSendWeeklyRecap(Date.now(), this.getBotMeta("last_weekly_recap"))) {
+        try {
+          const [cfg, daily, wellnessRows, activePlan] = await Promise.all([
+            this.currentCfg().catch(() => undefined),
+            loadDailySummary(this.env, sql).catch(() => null),
+            loadWellness(this.env, sql, 3).catch(() => []),
+            activePlanSnapshot(this.env, sql, today, all).catch(() => ""),
+          ]);
+          const history = await this.recentDialogue(6);
+          const extraBits = [
+            prof ? `跑者画像：\n${prof}` : "",
+            coaching ? `短期教练备忘：\n${coaching}` : "",
+          ].filter(Boolean).join("\n\n");
+          const recap = await composeCoachNote(
+            this.env,
+            cfg,
+            "现在是周日晚间，请给跑者发一条 3-4 句微信口吻的本周训练周复盘：对比本周与上周跑量/强度占比，点出做得好的一点与下周最该调整的一点。",
+            buildSnapshot(all, Date.now(), daily || undefined, {
+              activePlan,
+              wellness: formatWellnessLines(wellnessRows),
+            }),
+            extraBits,
+            history,
+          ).catch(() => "");
+          if (recap && !shouldStaySilent(recap)) {
+            const body = `📊 ${recap}`;
+            if (await this.pushChannelMessage(body)) {
+              await this.rememberSpoken(body);
+              this.setBotMeta("last_weekly_recap", thisMon);
+              this.sql`INSERT OR REPLACE INTO proactive_log(id, text, at) VALUES (${`weekly-recap-${thisMon}-${Date.now()}`}, ${body}, ${Date.now()})`;
+              console.log(`[proactive-weekly-recap-sent] ${thisMon}`);
+              return `sent-weekly-recap: ${thisMon}`;
+            }
+          }
+        } catch (e) {
+          console.error("[proactive-weekly-recap-fail]", e instanceof Error ? e.message : String(e));
+        }
+      }
+
       this.sql`CREATE TABLE IF NOT EXISTS proactive_log(id TEXT PRIMARY KEY, text TEXT, at INTEGER)`;
       const last = this.sql`SELECT at FROM proactive_log ORDER BY at DESC LIMIT 1` as { at: number }[];
       // 12 小时内最多打扰一次，减少低价值噪音
       if (last.length && Date.now() - last[0].at < 12 * 3600_000) return "recent";
 
-      // 注意：sql 必须是箭头闭包、以方法形式调 this.sql（bind/摘出来都会丢 ctx）
-      const sql = this.sqlFn();
-      const all = await loadWorkouts(this.env, sql);
-
-      // 优先检查 GitHub Actions 定时同步进来的全新跑步记录（昨天或今天、且未推送过）：
+      // 检查 GitHub Actions 定时同步进来的全新跑步记录（昨天或今天、且未推送过）：
       // 首次运行只静默记下当前最新 id，绝不对旧训练补推骚扰。
       const runs = all.filter((r) => RUN_TYPES.includes(r.type || "") && r.id && r.date)
         .sort((a, b) => String(a.date).localeCompare(String(b.date)) || Number(a.start_utc || 0) - Number(b.start_utc || 0));
@@ -1247,12 +1357,11 @@ export class SportDbAgent extends Think<Env> {
         this.setLastReviewedWorkoutId(latestRun.id);
         if ((latestRun.date || "") >= yesterday) {
           try {
-            const [cfg, prof, daily, wellnessRows, activePlan, sRows] = await Promise.all([
+            const [cfg, daily, wellnessRows, activePlan, sRows] = await Promise.all([
               this.currentCfg().catch(() => undefined),
-              repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => ""),
               loadDailySummary(this.env, sql).catch(() => null),
               loadWellness(this.env, sql, 3).catch(() => []),
-              activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
+              activePlanSnapshot(this.env, sql, today, all).catch(() => ""),
               loadWorkoutSeriesRows(this.env, sql, latestRun).catch(() => []),
             ]);
             const diag = analyzeRunDecoupling(latestRun, sRows);
@@ -1288,25 +1397,13 @@ export class SportDbAgent extends Think<Env> {
         }
       }
 
-      let prof = "";
-      try {
-        prof = String(await repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get() || "");
-      } catch { /* 没画像就算了 */ }
-      let coaching = "";
-      try {
-        coaching = String(await repoProfileProvider(this.env, NOTES_PATH, sql, NOTES_SEED).get() || "");
-      } catch { /* 没备注就算了 */ }
       const recoveryMode = isRecoveryProfile(prof);
       let signals = analyzeSignals(all, Date.now(), { recoveryMode });
 
-      // 计划漏练也算信号：读最近的计划，把"该练没打卡"并进来
+      // 计划漏练也算信号：与 syncActivePlanWithWorkouts 同口径取当前活跃计划，先核销再判漏练
       try {
-        const listing = await listPlans(this.env);
-        const slug = (listing.match(/^([a-z0-9-]+)：/m) || [])[1];
-        if (slug) {
-          const plan = await readPlan(this.env, slug);
-          if (plan) signals = signals.concat(planSignals(plan, bjToday()));
-        }
+        const picked = await pickActivePlan(this.env, today);
+        if (picked) signals = signals.concat(planSignals(picked.plan, today, all));
       } catch { /* 没计划就算了 */ }
 
       // 只针对高价值信号开口（高负荷/跑量暴涨/计划漏练），普通低权重波动不再骚扰
@@ -1384,6 +1481,7 @@ export class SportDbAgent extends Think<Env> {
       const sql = this.sqlFn();
       invalidateAllDataCache(sql);
       const after = await loadWorkouts(this.env, sql);
+      await syncActivePlanWithWorkouts(this.env, after, bjToday(), sql).catch(() => null);
       const added = diffNewWorkouts(beforeIds, after, sinceDate);
       let body = formatSyncDiff(added);
 
@@ -1847,11 +1945,11 @@ export class SportDbAgent extends Think<Env> {
         provider: {
           get: async () => {
             try {
-              const [all, daily, wellnessRows, activePlan] = await Promise.all([
-                loadWorkouts(this.env, sql),
+              const all = await loadWorkouts(this.env, sql);
+              const [daily, wellnessRows, activePlan] = await Promise.all([
                 loadDailySummary(this.env, sql).catch(() => null),
                 loadWellness(this.env, sql, 3).catch(() => []),
-                activePlanSnapshot(this.env, sql, bjToday()).catch(() => ""),
+                activePlanSnapshot(this.env, sql, bjToday(), all).catch(() => ""),
               ]);
               return buildSnapshot(all, Date.now(), daily || undefined, {
                 activePlan,
@@ -1899,6 +1997,46 @@ export class SportDbAgent extends Think<Env> {
     return `**📋 当前跑者档案**\n${prof || "（空）"}\n\n**📝 短期教练备忘**\n${notes || "（空）"}\n\n有不对或要补充的直接告诉我，我会更新档案。`;
   }
 
+  /** /today 零 token 速览卡片：赛事倒计时、当前计划、本周跑量与负荷、最近一次跑步与体感。 */
+  @callable()
+  async todaySummary(): Promise<string> {
+    const sql = this.sqlFn();
+    const today = bjToday();
+    let all: Awaited<ReturnType<typeof loadWorkouts>> = [];
+    let loadErr = "";
+    try {
+      all = await loadWorkouts(this.env, sql);
+    } catch (e) {
+      loadErr = e instanceof Error ? e.message : String(e);
+    }
+    const shared = profileShared(this.env);
+    let localProf = "";
+    let localNotes = "";
+    if (!shared) {
+      try {
+        const ctx = this.context as { getBlocks?: () => { label?: string; content?: string }[] };
+        const bs = ctx.getBlocks?.() ?? [];
+        localProf = String(bs.find((b) => b.label === "user_profile")?.content || "").trim();
+        localNotes = String(bs.find((b) => b.label === "coaching_notes")?.content || "").trim();
+      } catch { /* 忽略 */ }
+    }
+    const [wellnessRows, activePlan, prof, notes] = await Promise.all([
+      loadWellness(this.env, sql, 3).catch(() => []),
+      activePlanSnapshot(this.env, sql, today, all).catch(() => ""),
+      shared ? repoProfileProvider(this.env, PROFILE_PATH, sql, PROFILE_SEED).get().catch(() => "") : Promise.resolve(localProf),
+      shared ? repoProfileProvider(this.env, NOTES_PATH, sql, NOTES_SEED).get().catch(() => "") : Promise.resolve(localNotes),
+    ]);
+    const goals = extractRaceGoals(String(prof || ""), today);
+    const card = formatTodayCard({
+      all,
+      goals,
+      activePlan,
+      wellness: formatWellnessLines(wellnessRows),
+      notes: String(notes || ""),
+    });
+    return loadErr ? `${card}\n⚠️ 运动记录拉取失败（${loadErr.slice(0, 80)}），以上数字可能不完整。` : card;
+  }
+
   @callable()
   async status(): Promise<string> {
     // 上下文水位：消息条数 + 文本估算 token + 记忆块大小。不调模型，零 token 开销。
@@ -1927,11 +2065,29 @@ export class SportDbAgent extends Think<Env> {
     try {
       usage = "用量：" + (await this.usageReport(7)).split("\n").slice(0, 2).join("；");
     } catch { /* 没记账就算了 */ }
+    let recentErrLine = "最近 48h 异常：无 ✅";
+    try {
+      this.sql`CREATE TABLE IF NOT EXISTS error_log(id TEXT PRIMARY KEY, msg TEXT, at INTEGER)`;
+      const since48 = Date.now() - 48 * 3600_000;
+      const cntRows = this.sql`SELECT COUNT(*) AS n FROM error_log WHERE at >= ${since48}` as { n?: number }[];
+      const totalErrs = Number(cntRows[0]?.n || 0);
+      const errs = this.sql`SELECT msg, at FROM error_log WHERE at >= ${since48} ORDER BY at DESC LIMIT 2` as
+        { msg?: string; at?: number }[];
+      if (errs.length) {
+        const fmt = errs.map((e) => {
+          const ts = bjIso(new Date(Number(e.at || Date.now()))).slice(5, 16).replace("T", " ");
+          const snippet = String(e.msg || "").replace(/\s+/g, " ").trim().slice(0, 90);
+          return `${ts} ${snippet}`;
+        }).join(" | ");
+        recentErrLine = `最近 48h 异常（共 ${totalErrs} 条）：${fmt}`;
+      }
+    } catch { /* 还没建表就算了 */ }
     return `上下文水位（估算，中文按3字≈1tk）：\n`
       + `消息 ${messages.length} 条，约${est(messages.reduce((a, m) => a + textOf(m), ""))}tk\n`
       + `记忆块：${blockLines}\n`
       + `窗口上限 400k，输出上限 50k；满了发 /new 另起（画像保留）。\n`
       + (usage ? usage + "\n" : "")
+      + `${recentErrLine}\n`
       + `（msgChars=${msgChars} 供调试）`;
   }
 
@@ -2128,7 +2284,18 @@ export class SportDbAgent extends Think<Env> {
           if (args.action === "list") return listPlans(env);
           if (args.action === "progress") {
             const p = await readPlan(env, args.slug || "");
-            return p ? planProgress(p, bjToday()) : `失败：找不到计划 ${args.slug}（先 manage_plan(action="list")）。`;
+            if (!p) return `失败：找不到计划 ${args.slug}（先 manage_plan(action="list")）。`;
+            const all = await loadWorkouts(env, sql).catch(() => []);
+            const today = bjToday();
+            const rec = reconcilePlanWithWorkouts(p, all, today);
+            let saved = false;
+            if (rec.changed && env.GH_PAT && args.slug) {
+              saved = await writePlan(env, args.slug, rec.plan, "auto-sync", sql).then(() => true).catch(() => false);
+            }
+            const autoNote = rec.matchedDates.length
+              ? `\n（已按真实记录自动核销${saved ? "并保存" : "（仅本次预览，未写回仓库）"}：${rec.matchedDates.join("、")}）`
+              : "";
+            return `${planProgress(rec.plan, today)}${autoNote}`;
           }
           if (args.action === "mark") {
             const p = await readPlan(env, args.slug || "");

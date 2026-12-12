@@ -2,7 +2,7 @@
 // 设计原则：宁可少说也别啰嗦 —— 没信号就闭嘴；有信号也只给一条最有价值的。
 // 不调模型、不花 token，模板化输出数字，避免自动消息里出现幻觉。
 // 注：这里用显式 .ts 后缀，好让 node --test 直接跑测试（tsconfig 已开 allowImportingTsExtensions）。
-import { RUN_TYPES, num, type Row } from "./github.ts";
+import { RUN_TYPES, grpOf, num, type Row } from "./github.ts";
 import { buildAbilityBaseline, computeLoad, estimateMaxHr, mergeSessions, recentWeeklyKm, sessionIntensityTag, zoneSummary } from "./coachload.ts";
 
 export interface Signal {
@@ -419,4 +419,107 @@ export function analyzeSignals(all: Row[], now = Date.now(), ctx?: SignalContext
   }
 
   return out.sort((a, b) => b.weight - a.weight);
+}
+
+/** 北京时间今天所在周的周一（YYYY-MM-DD） */
+export function bjMonday(now = Date.now()): string {
+  return mondayOf(bjToday(now));
+}
+
+/**
+ * 周日真人周复盘发送闸门（纯函数）：
+ * 仅在周日 15:00~22:00（7 小时窗口 > 6 小时定时步长，避免 DO 闹钟抖动漏掉）且本周尚未发送时返回 true。
+ */
+export function shouldSendWeeklyRecap(now: number, lastSentWeekMonday: string): boolean {
+  if (bjWeekday(now) !== "周日") return false;
+  const hour = bjHour(now);
+  if (hour < 15 || hour >= 22) return false;
+  return bjMonday(now) !== String(lastSentWeekMonday || "").trim();
+}
+
+/**
+ * 赛前 1 天自动提醒闸门（纯函数）：
+ * 当用户画像存在明确的明日目标赛事（daysLeft === 1）、处于 14:00~22:00 且未发过该场提醒时返回目标对象。
+ */
+export function pickRaceEveGoal<T extends { date: string; daysLeft: number; label: string }>(
+  goals: T[], now: number, lastSentKey: string,
+): T | null {
+  const hour = bjHour(now);
+  if (hour < 14 || hour >= 22) return null;
+  for (const g of goals) {
+    if (g.daysLeft === 1 && lastSentKey !== `race-eve-${g.date}`) return g;
+  }
+  return null;
+}
+
+/**
+ * /today 零 token 速览卡片（纯函数）：
+ * 1 秒展示倒计时、当前计划与今日安排、本周/上周跑量与负荷、最近一次跑步与近期体感。
+ */
+export function formatTodayCard(opts: {
+  all: Row[];
+  now?: number;
+  goals?: Array<{ date: string; daysLeft: number; label: string }>;
+  activePlan?: string;
+  wellness?: string[];
+  notes?: string;
+}): string {
+  const now = opts.now ?? Date.now();
+  const today = bjToday(now);
+  const mon = mondayOf(today);
+  const sun = shift(mon, -1);
+  const prevMon = shift(mon, -7);
+  const dated = opts.all.filter((r) => /^\d{4}-\d{2}-\d{2}$/.test(r.date || "") && (r.date || "") <= today);
+  const sorted = [...dated].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+
+  const thisWeek = agg(inRange(sorted, mon, today));
+  const lastWeek = agg(inRange(sorted, prevMon, sun));
+  const load = computeLoad(dated, now);
+  const zs = zoneSummary(inRange(sorted, shift(today, -29), today));
+  const merged = mergeSessions(sorted);
+  const latest = merged[merged.length - 1];
+
+  const lines: string[] = [`**📅 今日速览（${today} ${bjWeekday(now)}）**`];
+  const g0 = opts.goals?.[0];
+  if (g0) {
+    const cd = g0.daysLeft === 0 ? "**就是今天！**" : `还有 **${g0.daysLeft} 天**`;
+    lines.push(`🏁 距离 **${g0.label}**（${g0.date}）${cd}`);
+  }
+  if (opts.activePlan) {
+    lines.push(`📋 计划：${opts.activePlan}`);
+  }
+  lines.push(
+    `🏃 本周（${mon}~${today}）：**${thisWeek.runs} 次 / ${thisWeek.km.toFixed(1)}km**`
+    + (thisWeek.runs ? `（均配 ${fmtPace(thisWeek.pace)}，均心率 ${thisWeek.hr ? Math.round(thisWeek.hr) : "—"}）` : "")
+    + (lastWeek.km > 0 ? `；上周 ${lastWeek.km.toFixed(1)}km` : ""),
+  );
+  if (load.trimp28 > 0 || zs.totalMin > 0) {
+    lines.push(
+      `⚖️ 负荷：近7天 TRIMP ${Math.round(load.trimp7)} / ACWR **${load.acwr.toFixed(2)}**`
+      + (zs.totalMin > 0 ? `；近30天 Z1-2 ${zs.easyPct}% / Z4-5 ${zs.hardPct}%` : ""),
+    );
+  }
+  if (latest) {
+    const km = num(latest.distance_m) / 1000;
+    const dur = num(latest.duration_s);
+    const t = String(latest.type || "");
+    const kind = grpOf(t);
+    const speedOrPace = km > 0 && dur > 0
+      ? (t.includes("riding") ? ` ${(km / (dur / 3600)).toFixed(1)}km/h` : RUN_TYPES.includes(t) ? ` ${fmtPace(dur / km)}/km` : "")
+      : "";
+    const distOrDur = km >= 0.1 ? `${km.toFixed(2)}km` : `${Math.round(dur / 60)}分钟`;
+    const hr = num(latest.avg_hr) ? ` HR${Math.round(num(latest.avg_hr))}` : "";
+    lines.push(`🕒 最近一次：${latest.date} ${kind} ${distOrDur}${speedOrPace}${hr}`);
+  }
+  if (opts.wellness?.length) {
+    lines.push(`💬 近期体感：${opts.wellness[0].replace(/^-\s*/, "")}`);
+  }
+  const noteLines = String(opts.notes || "")
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter((x) => x.startsWith("[20"));
+  if (noteLines.length) {
+    lines.push(`📝 备忘：${noteLines[noteLines.length - 1]}`);
+  }
+  return lines.join("\n");
 }

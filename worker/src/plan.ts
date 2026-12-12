@@ -7,7 +7,8 @@
 //     "sessions": [ { "date": "YYYY-MM-DD", "type": "easy|long|tempo|interval|rest|race|other",
 //                     "target": "6km @6'10", "status": "planned|done|skipped", "actual": "", "note": "" } ] }
 import type { Env } from "./env.ts";
-import { ghGetFile, ghPutFile, type SqlTag } from "./github.ts";
+import { RUN_TYPES, fmtPace, ghGetFile, ghPutFile, num, type Row, type SqlTag } from "./github.ts";
+import { mergeSessions } from "./coachload.ts";
 
 export type SessionStatus = "planned" | "done" | "skipped";
 export interface Session {
@@ -95,9 +96,75 @@ export function planProgress(plan: Plan, today: string): string {
   return lines.join("\n");
 }
 
-/** 该练没练的信号（给主动教练用）。 */
-export function planSignals(plan: Plan, today: string): { key: string; weight: number; text: string }[] {
-  const missed = plan.sessions.filter((s) => s.status === "planned" && s.date < today && s.type !== "rest");
+/**
+ * 用真实运动记录自动核销计划里的待完成课表（纯函数，不修改原对象）：
+ * - 对 status="planned"、非 rest、date <= today 的课表，按日期匹配当天合并后的运动记录；
+ * - 跑步类课表（easy/long/tempo/interval/race）只匹配跑步记录，other 匹配任意运动；
+ * - 匹配上则标为 done，并在 actual 为空时填入真实距离/配速/心率摘要。
+ */
+export function reconcilePlanWithWorkouts(
+  plan: Plan, workouts: Row[], today: string,
+): { plan: Plan; changed: boolean; matchedDates: string[] } {
+  if (!workouts.length || !plan.sessions.length) {
+    return { plan, changed: false, matchedDates: [] };
+  }
+  const merged = mergeSessions(workouts);
+  const runsByDate = new Map<string, typeof merged>();
+  const allByDate = new Map<string, typeof merged>();
+  for (const r of merged) {
+    const d = String(r.date || "");
+    if (!DATE_RE.test(d)) continue;
+    let allList = allByDate.get(d);
+    if (!allList) { allList = []; allByDate.set(d, allList); }
+    allList.push(r);
+    if (RUN_TYPES.includes(String(r.type || ""))) {
+      let runList = runsByDate.get(d);
+      if (!runList) { runList = []; runsByDate.set(d, runList); }
+      runList.push(r);
+    }
+  }
+
+  let changed = false;
+  const matchedDates: string[] = [];
+  const nextSessions = plan.sessions.map((s) => {
+    if (s.status !== "planned" || s.type === "rest" || s.date > today) return s;
+    const pool = s.type === "other" ? allByDate.get(s.date) : runsByDate.get(s.date);
+    if (!pool || !pool.length) return s;
+    const km = pool.reduce((a, r) => a + num(r.distance_m), 0) / 1000;
+    const dur = pool.reduce((a, r) => a + num(r.duration_s), 0);
+    if (km < 0.3 && dur < 180) return s;
+    // 当天未结束时防止热身/慢颠误核销主课：若 target 写了具体公里数则至少跑够一半，race 至少跑够 1km
+    if (s.date === today) {
+      const tm = /(\d+(?:\.\d+)?)\s*(?:km|公里)/i.exec(s.target || "");
+      if (tm && km < Number(tm[1]) * 0.5) return s;
+      if (s.type === "race" && km < 1.0) return s;
+    }
+    const hrs = pool.map((r) => num(r.avg_hr)).filter((h) => h > 0);
+    const avgHr = hrs.length ? Math.round(hrs.reduce((a, b) => a + b, 0) / hrs.length) : 0;
+    const actualSummary = [
+      km >= 0.3 ? `${km.toFixed(1)}km` : `${Math.round(dur / 60)}分钟`,
+      km >= 0.3 && dur > 0 ? `@${fmtPace(dur / km)}` : "",
+      avgHr ? `HR${avgHr}` : "",
+    ].filter(Boolean).join(" ");
+    changed = true;
+    if (!matchedDates.includes(s.date)) matchedDates.push(s.date);
+    return {
+      ...s,
+      status: "done" as SessionStatus,
+      actual: s.actual || `${actualSummary}（自动核销）`,
+    };
+  });
+
+  if (!changed) return { plan, changed: false, matchedDates: [] };
+  return { plan: { ...plan, sessions: nextSessions }, changed: true, matchedDates };
+}
+
+/** 该练没练的信号（给主动教练用；传入 workouts 时先自动核销，绝不对已跑过的课误报漏练）。 */
+export function planSignals(
+  plan: Plan, today: string, workouts?: Row[],
+): { key: string; weight: number; text: string }[] {
+  const effective = workouts?.length ? reconcilePlanWithWorkouts(plan, workouts, today).plan : plan;
+  const missed = effective.sessions.filter((s) => s.status === "planned" && s.date < today && s.type !== "rest");
   if (!missed.length) return [];
   const last = missed[missed.length - 1];
   return [{
@@ -166,9 +233,44 @@ export async function listPlans(env: Env): Promise<string> {
 const ACTIVE_PLAN_CACHE_KEY = "plans/.active_snapshot";
 const ACTIVE_PLAN_TTL_MS = 60_000;
 
+/** 找到当前最活跃的一份计划（优先有未完成课表的最新计划）。 */
+export async function pickActivePlan(
+  env: Env, today: string,
+): Promise<{ slug: string; plan: Plan } | null> {
+  const listing = await listPlans(env);
+  const slugs = [...listing.matchAll(/^([a-z0-9][a-z0-9-]+)：/gm)].map((m) => m[1]);
+  if (!slugs.length) return null;
+  let chosen: { slug: string; plan: Plan } | null = null;
+  for (const slug of slugs.slice(-3).reverse()) {
+    const p = await readPlan(env, slug);
+    if (!p) continue;
+    if (!chosen) chosen = { slug, plan: p };
+    const hasUpcoming = p.sessions.some((s) => s.status === "planned" && s.date >= today);
+    if (hasUpcoming) return { slug, plan: p };
+  }
+  return chosen;
+}
+
+/** 自动用真实运动记录核销当前活跃计划并写回仓（有改动且配了 GH_PAT 才写，幂等）。 */
+export async function syncActivePlanWithWorkouts(
+  env: Env, workouts: Row[], today: string, sql?: SqlTag,
+): Promise<{ slug: string; plan: Plan; matchedDates: string[] } | null> {
+  try {
+    const picked = await pickActivePlan(env, today);
+    if (!picked) return null;
+    const rec = reconcilePlanWithWorkouts(picked.plan, workouts, today);
+    if (rec.changed && env.GH_PAT) {
+      await writePlan(env, picked.slug, rec.plan, "auto-sync", sql).catch(() => null);
+    }
+    return { slug: picked.slug, plan: rec.plan, matchedDates: rec.matchedDates };
+  } catch {
+    return null;
+  }
+}
+
 /** 为 data_snapshot 提供紧凑的当前活跃计划摘要（带 60s 缓存，无计划返回空串）。 */
 export async function activePlanSnapshot(
-  env: Env, sql: SqlTag | undefined, today: string,
+  env: Env, sql: SqlTag | undefined, today: string, workouts?: Row[],
 ): Promise<string> {
   if (sql) {
     try {
@@ -182,30 +284,18 @@ export async function activePlanSnapshot(
   }
   let summary = "";
   try {
-    const listing = await listPlans(env);
-    const slugs = [...listing.matchAll(/^([a-z0-9][a-z0-9-]+)：/gm)].map((m) => m[1]);
-    if (slugs.length) {
-      // 优先取最后一个（通常最新日期命名）或有未完成课表的计划
-      let chosen: { slug: string; plan: Plan } | null = null;
-      for (const slug of slugs.slice(-3).reverse()) {
-        const p = await readPlan(env, slug);
-        if (!p) continue;
-        if (!chosen) chosen = { slug, plan: p };
-        const hasUpcoming = p.sessions.some((s) => s.status === "planned" && s.date >= today);
-        if (hasUpcoming) { chosen = { slug, plan: p }; break; }
-      }
-      if (chosen) {
-        const p = chosen.plan;
-        const train = p.sessions.filter((s) => s.type !== "rest");
-        const done = train.filter((s) => s.status === "done").length;
-        const pct = train.length ? Math.round((done / train.length) * 100) : 0;
-        const missed = p.sessions.filter((s) => s.status === "planned" && s.date < today && s.type !== "rest");
-        const next = p.sessions.filter((s) => s.status === "planned" && s.date >= today).slice(0, 3);
-        const bits = [`「${p.name}」(${chosen.slug}) 完成率 ${pct}%（${done}/${train.length}）`];
-        if (missed.length) bits.push(`未打卡 ${missed.length} 次（最近 ${missed[missed.length - 1].date} ${missed[missed.length - 1].target || missed[missed.length - 1].type}）`);
-        if (next.length) bits.push(`接下来：${next.map((s) => `${s.date} ${s.target || s.type}`).join("；")}`);
-        summary = bits.join("；");
-      }
+    const chosen = await pickActivePlan(env, today);
+    if (chosen) {
+      const p = workouts?.length ? reconcilePlanWithWorkouts(chosen.plan, workouts, today).plan : chosen.plan;
+      const train = p.sessions.filter((s) => s.type !== "rest");
+      const done = train.filter((s) => s.status === "done").length;
+      const pct = train.length ? Math.round((done / train.length) * 100) : 0;
+      const missed = p.sessions.filter((s) => s.status === "planned" && s.date < today && s.type !== "rest");
+      const next = p.sessions.filter((s) => s.status === "planned" && s.date >= today).slice(0, 3);
+      const bits = [`「${p.name}」(${chosen.slug}) 完成率 ${pct}%（${done}/${train.length}）`];
+      if (missed.length) bits.push(`未打卡 ${missed.length} 次（最近 ${missed[missed.length - 1].date} ${missed[missed.length - 1].target || missed[missed.length - 1].type}）`);
+      if (next.length) bits.push(`接下来：${next.map((s) => `${s.date} ${s.target || s.type}`).join("；")}`);
+      summary = bits.join("；");
     }
   } catch { /* 无计划或网络异常返回空 */ }
   if (sql) {
