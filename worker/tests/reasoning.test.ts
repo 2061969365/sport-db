@@ -73,3 +73,37 @@ test("tapSseStream：零改动透传原始字节，并在流结束前同步提�
   assert.deepEqual(captured!.toolCallIds, ["call_xyz"]);
   assert.deepEqual(captured!.toolNames, ["workout_series"]);
 });
+
+test("tapSseStream：持续推 reasoning_content 时续命不触发空闲超时，真正卡死才触发", async () => {
+  let timedOut = 0;
+  const enc = new TextEncoder();
+  const src = new ReadableStream<Uint8Array>({
+    async start(c) {
+      c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "a" } }] })}\n\n`));
+      await new Promise((r) => setTimeout(r, 35));
+      c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "b" } }] })}\n\n`));
+      await new Promise((r) => setTimeout(r, 35));
+      c.enqueue(enc.encode("data: [DONE]\n\n"));
+      c.close();
+    },
+  });
+  const tapped = tapSseStream(src, Date.now(), () => {}, {
+    idleTimeoutMs: 70,
+    onIdleTimeout: () => { timedOut++; },
+  });
+  const r = tapped.getReader();
+  while (!(await r.read()).done) { /* drain */ }
+  assert.equal(timedOut, 0, "每 35ms 有分片时不应触发 70ms 空闲超时");
+
+  let stalled = 0;
+  const hung = new ReadableStream<Uint8Array>({
+    start() { /* 故意不推送也不关闭，模拟死连接 */ },
+  });
+  const tappedHung = tapSseStream(hung, Date.now(), () => {}, {
+    idleTimeoutMs: 40,
+    onIdleTimeout: () => { stalled++; },
+  });
+  await new Promise((res) => setTimeout(res, 90));
+  await tappedHung.cancel().catch(() => null);
+  assert.equal(stalled, 1, "超过 idleTimeoutMs 无任何分片必须触发空闲回调");
+});

@@ -39,11 +39,11 @@ IMAGE_MODEL = "mimo-v2.6-flash-free"
 # 网关暂停：2026-10-28 12:20 已解除。
 # 置 "1" = 不调用模型：聊天回维护提示、截图只存不识别（进 review，恢复后自动补录）。
 GATEWAY_PAUSED = "0"
-# 备用网关：旧主用 zen（2026-11-22 降为备用，仅主网关全挂时兜底；它只校验
-# Authorization 是否存在，所以假 key "1" 即可）。更早的 apius2 已彻底停用。
-VISION_ENDPOINT_ALT = "https://zen.uflash.ccwu.cc/v1/chat/completions"
-VISION_MODEL_ALT = "deepseek-v4.1-flash-free"
-ALT_API_KEY = "1"
+# 备用网关：原 zen.uflash.ccwu.cc 已 530 失效，先置空避免主网关波动时白撞死网关拖慢重试。
+# 如后续有新的可用备用网关，再取消注释填入。
+# VISION_ENDPOINT_ALT = "https://zen.uflash.ccwu.cc/v1/chat/completions"
+# VISION_MODEL_ALT = "deepseek-v4.1-flash-free"
+# ALT_API_KEY = "1"
 # 天气工具默认城市（留空 / 删掉则让用户每次说城市）。也可改用 HOME_LAT/HOME_LON。
 # HOME_CITY = "上海"
 

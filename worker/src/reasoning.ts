@@ -82,14 +82,23 @@ export function stripTurnReasoning(body: string | null): string | null {
   }
 }
 
+export interface TapSseOptions {
+  /** 相邻两个 SSE 分片（含 reasoning_content）的最大空闲毫秒数；超时触发 onIdleTimeout 主动中止死流。 */
+  idleTimeoutMs?: number;
+  onIdleTimeout?: () => void;
+}
+
 /**
  * 零延迟透传 SSE 流：原样把字节交给下游 AI SDK，同时在 flush() 前同步完成
  * reasoning_content / tool_call_id / usage 的提取，保证下一步请求发出前缓存已就绪。
+ * 若配置 idleTimeoutMs，只要持续收到任意 SSE 字节（包含 reasoning_content）就会重置计时，
+ * 既绝不误杀正常长思考，又能及时掐断真正卡死的半开连接。
  */
 export function tapSseStream(
   body: ReadableStream<Uint8Array>,
   startedAt: number,
   onDone: (cap: SseStepCapture) => void,
+  opts?: TapSseOptions,
 ): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
   let buf = "";
@@ -100,6 +109,24 @@ export function tapSseStream(
   let usage: unknown = null;
   let firstChunkMs = -1;
   let firstContentMs = -1;
+  const idleMs = opts?.idleTimeoutMs && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : 0;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let finished = false;
+  const clearIdle = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const armIdle = () => {
+    if (!idleMs || finished) return;
+    clearIdle();
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      if (!finished) opts?.onIdleTimeout?.();
+    }, idleMs);
+  };
+  armIdle();
 
   const parseLine = (rawLine: string) => {
     const line = rawLine.trim();
@@ -141,6 +168,7 @@ export function tapSseStream(
 
   return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
+      armIdle();
       if (firstChunkMs < 0) firstChunkMs = Date.now() - startedAt;
       controller.enqueue(chunk);
       try {
@@ -153,6 +181,8 @@ export function tapSseStream(
       } catch { /* 采样失败不影响主响应流 */ }
     },
     flush() {
+      finished = true;
+      clearIdle();
       try {
         buf += dec.decode();
         if (buf.trim()) parseLine(buf);

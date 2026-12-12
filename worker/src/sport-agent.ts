@@ -185,8 +185,8 @@ export class SportDbAgent extends Think<Env> {
   private tgTypingTimer?: ReturnType<typeof setInterval>;
   private tgProgressDelay?: ReturnType<typeof setTimeout>;
   private tgProgressMsg?: { chatId: string; messageId: number; updated?: boolean };
-  /** 流式空闲看门狗：工具执行也算间隙，给 2 分钟，避免长工具被误判卡死。 */
-  override chatStreamStallTimeoutMs = 120_000;
+  /** 流式空闲看门狗：DeepSeek 思考流（reasoning_content）对 AI SDK 不可见，给足 5 分钟防误杀；真实死连接由底层 60s 建连 + 90s SSE 空闲看门狗精准掐断。 */
+  override chatStreamStallTimeoutMs = 300_000;
 
   /** 读取当前回复目标（供进度占位、推送、错误兜底复用）。 */
   private currentReplyTarget(): { channel: string; chatId: string } {
@@ -206,7 +206,7 @@ export class SportDbAgent extends Think<Env> {
     if (channel !== "tg" || !chatId || !this.env.TG_BOT_TOKEN) return;
     const startedAt = Date.now();
     this.tgTypingTimer = setInterval(() => {
-      if (Date.now() - startedAt > 75_000) {
+      if (Date.now() - startedAt > 240_000) {
         if (this.tgTypingTimer) { clearInterval(this.tgTypingTimer); this.tgTypingTimer = undefined; }
         return;
       }
@@ -502,29 +502,55 @@ export class SportDbAgent extends Think<Env> {
             }));
         } catch { /* 记录失败无所谓 */ }
         const startedAt = Date.now();
-        const timeout = AbortSignal.timeout(90_000);
-        const anySig = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
-        const signal = init?.signal
-          ? (anySig ? anySig([init.signal, timeout]) : init.signal)
-          : timeout;
-        let resp = await fetch(targetUrl, { ...init, headers: h, body: body ?? init?.body, signal });
-        if (resp.status === 400 && replayed > 0) {
-          const errSnippet = await resp.clone().text().catch(() => "");
-          console.warn("[reasoning-replay-400]", errSnippet.slice(0, 200));
-          replayed = 0;
-          const clean = stripTurnReasoning(body);
-          resp = await fetch(targetUrl, { ...init, headers: h, body: clean ?? init?.body, signal });
+        // 拆分「建连/首响头超时(60s)」与「流式活跃超时(90s无任何分片 / 240s总上限)」：
+        // 晚高峰 DeepSeek 长思考期间只要每秒仍在推 reasoning_content 就不掐断，真正卡死的死连接 60s 内快速失败重试。
+        const ac = new AbortController();
+        const onCallerAbort = () => ac.abort(init?.signal?.reason || new Error("请求已取消"));
+        if (init?.signal) {
+          if (init.signal.aborted) onCallerAbort();
+          else init.signal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+        let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+          connectTimer = undefined;
+          ac.abort(new Error("网关建连超时（60s）"));
+        }, 60_000);
+        const clearConnect = () => {
+          if (connectTimer !== undefined) { clearTimeout(connectTimer); connectTimer = undefined; }
+        };
+        let resp: Response;
+        try {
+          resp = await fetch(targetUrl, { ...init, headers: h, body: body ?? init?.body, signal: ac.signal });
+          if (resp.status === 400 && replayed > 0) {
+            const errSnippet = await resp.clone().text().catch(() => "");
+            console.warn("[reasoning-replay-400]", errSnippet.slice(0, 200));
+            replayed = 0;
+            const clean = stripTurnReasoning(body);
+            resp = await fetch(targetUrl, { ...init, headers: h, body: clean ?? init?.body, signal: ac.signal });
+          }
+        } finally {
+          clearConnect();
         }
         if (resp.status >= 400) {
+          if (init?.signal) init.signal.removeEventListener("abort", onCallerAbort);
           const errSnippet = await resp.clone().text().catch(() => "");
           console.log("[model-res]", resp.status, targetUrl.replace(/^https:\/\/[^/]+/, ""),
             `effort=${reqEffort}`, errSnippet.slice(0, 240));
           return resp;
         }
-        // 零延迟透传 SSE：同步记录本步 reasoning_content + toolCallIds 供下一步续传，并输出观测日志。
+        // 零延迟透传 SSE：同步记录本步 reasoning_content + toolCallIds 供下一步续传，并挂 90s 空闲 / 240s 总上限看门狗。
         const ct = resp.headers.get("content-type") || "";
         if (resp.ok && resp.body && /event-stream/i.test(ct)) {
+          let totalTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+            totalTimer = undefined;
+            ac.abort(new Error("网关流式总耗时超限（240s）"));
+          }, 240_000);
+          const cleanupStream = () => {
+            if (totalTimer !== undefined) { clearTimeout(totalTimer); totalTimer = undefined; }
+            if (init?.signal) init.signal.removeEventListener("abort", onCallerAbort);
+          };
+          ac.signal.addEventListener("abort", cleanupStream, { once: true });
           const tapped = tapSseStream(resp.body, startedAt, (cap) => {
+            cleanupStream();
             if (cap.think && cap.toolCallIds.length) {
               for (const id of cap.toolCallIds) turnReasoning.set(id, cap.think);
             }
@@ -546,6 +572,9 @@ export class SportDbAgent extends Think<Env> {
               thinkChars: cap.think.length,
               contentChars: cap.content.length,
             }));
+          }, {
+            idleTimeoutMs: 90_000,
+            onIdleTimeout: () => ac.abort(new Error("网关流式空闲超时（90s无分片）")),
           });
           return new Response(tapped, {
             status: resp.status,
@@ -553,6 +582,7 @@ export class SportDbAgent extends Think<Env> {
             headers: resp.headers,
           });
         }
+        if (init?.signal) init.signal.removeEventListener("abort", onCallerAbort);
         return resp;
       };
 
@@ -647,8 +677,9 @@ export class SportDbAgent extends Think<Env> {
             return r;
           } catch (e) {
             const name = (e as Error)?.name || "";
-            lastErr = name === "TimeoutError" || name === "AbortError"
-              ? new Error("网关超时（90s）")
+            const msg = (e as Error)?.message || "";
+            lastErr = (name === "TimeoutError" || name === "AbortError") && !/超时/.test(msg)
+              ? new Error("网关超时（建连或流式中断）")
               : e;
             if (attempt === 0) { await backoff(attempt); continue; }
             if (mi < models.length - 1) { await sleep(1200); continue outer; }
@@ -1538,6 +1569,8 @@ export class SportDbAgent extends Think<Env> {
           "这期间问数据可以，但生成不了回答；数据没受影响。"
         : cls === "rate_limit"
         ? "模型服务在限流，等一两分钟再问一次就好。"
+        : /超时|Timeout|Stall|stall/i.test(raw)
+        ? "模型这次思考超时了（高峰期免费网关偏慢），直接再发一次就好；你的数据没受影响。"
         : /模型服务不可用|网关/.test(raw)
           ? "模型服务这会儿不可用（重试过也没成），过几分钟再试；你的数据没受影响。"
           : "这次没答上来。可以再发一次，或把问题拆小一点。";
