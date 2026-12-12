@@ -10,6 +10,7 @@ import { z } from "zod";
 import type { Env } from "./env";
 import { buildConfirmMarkup, feishuSend, finalReplyText, tgSend, tgSetCommands, tgTyping } from "./notify";
 import { pickReasoningEffort, type ReasoningEffort } from "./effort";
+import { injectTurnReasoning, stripTurnReasoning, tapSseStream } from "./reasoning";
 import { isPaused } from "./pause";
 import { analyzeSignals, bjHour, buildSnapshot, bjToday, shouldStaySilent } from "./proactive";
 import { analyzeRunDecoupling, buildTrainingDiagnosis } from "./coachload";
@@ -361,6 +362,9 @@ export class SportDbAgent extends Think<Env> {
       console.warn("[model-streaming] 配置里是 off，已忽略并强制流式（非流式会被网关限流）");
     }
 
+    // 仅限本 turn 内的多步工具调用间续传 reasoning_content（下一轮重新 buildModel 自动清空）。
+    const turnReasoning = new Map<string, string>();
+
     const raw: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
@@ -393,6 +397,7 @@ export class SportDbAgent extends Think<Env> {
         if (extra) for (const [k, v] of Object.entries(extra)) h.set(k, v);
         let reqModel = "";
         let reqEffort = "";
+        let replayed = 0;
         try {
           const b = body ? JSON.parse(body) : null;
           // 工具 view_repo_image 的结果里带 @@IMG@@<url>：把它变成真正的图片部件，
@@ -403,6 +408,12 @@ export class SportDbAgent extends Think<Env> {
             try { return String((JSON.parse(String(body)) as { model?: string }).model || ""); }
             catch { return String(b?.model || ""); }
           })();
+          // 同轮工具调用间续传上一步思考链（Interleaved Thinking），仅对 deepseek 生效
+          const rInj = injectTurnReasoning(body, turnReasoning, reqModel);
+          if (rInj.injected) {
+            body = rInj.body;
+            replayed = rInj.injected;
+          }
           reqEffort = String(b?.reasoning_effort || "");
           console.log("[model-req]", targetUrl.replace(/^https:\/\/[^/]+/, ""),
             JSON.stringify({
@@ -410,11 +421,11 @@ export class SportDbAgent extends Think<Env> {
               tools: (b?.tools || []).length,
               msgs: (b?.messages || []).length,
               model: reqModel,
-              kb: b ? Math.round(JSON.stringify(b).length / 1024) : 0,
+              kb: body ? Math.round(body.length / 1024) : 0,
               imgs: (b?.messages || []).reduce((n: number, m: { content?: unknown }) =>
                 n + (Array.isArray(m.content)
                   ? m.content.filter((p: { type?: string }) => p?.type === "image_url").length : 0), 0),
-              effort: reqEffort, stream: b?.stream, synth: synthSse,
+              effort: reqEffort, replayed, stream: b?.stream, synth: synthSse,
             }));
         } catch { /* 记录失败无所谓 */ }
         const startedAt = Date.now();
@@ -423,91 +434,47 @@ export class SportDbAgent extends Think<Env> {
         const signal = init?.signal
           ? (anySig ? anySig([init.signal, timeout]) : init.signal)
           : timeout;
-        const resp = await fetch(targetUrl, { ...init, headers: h, body: body ?? init?.body, signal });
+        let resp = await fetch(targetUrl, { ...init, headers: h, body: body ?? init?.body, signal });
+        if (resp.status === 400 && replayed > 0) {
+          const errSnippet = await resp.clone().text().catch(() => "");
+          console.warn("[reasoning-replay-400]", errSnippet.slice(0, 200));
+          replayed = 0;
+          const clean = stripTurnReasoning(body);
+          resp = await fetch(targetUrl, { ...init, headers: h, body: clean ?? init?.body, signal });
+        }
         if (resp.status >= 400) {
           const errSnippet = await resp.clone().text().catch(() => "");
           console.log("[model-res]", resp.status, targetUrl.replace(/^https:\/\/[^/]+/, ""),
             `effort=${reqEffort}`, errSnippet.slice(0, 240));
           return resp;
         }
-        // 旁路采样 SSE 流里的 reasoning_content / reasoning，完整观测模型真实思考内容与耗时。
+        // 零延迟透传 SSE：同步记录本步 reasoning_content + toolCallIds 供下一步续传，并输出观测日志。
         const ct = resp.headers.get("content-type") || "";
         if (resp.ok && resp.body && /event-stream/i.test(ct)) {
-          const [forSdk, forTrace] = resp.body.tee();
-          void (async () => {
-            try {
-              const reader = forTrace.getReader();
-              const dec = new TextDecoder();
-              let buf = "";
-              let think = "";
-              let content = "";
-              const toolNames: string[] = [];
-              const deltaKeys = new Set<string>();
-              let usage: unknown = null;
-              let firstChunkMs = -1;
-              let firstThinkMs = -1;
-              let firstContentMs = -1;
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (firstChunkMs < 0) firstChunkMs = Date.now() - startedAt;
-                buf += dec.decode(value, { stream: true });
-                let idx: number;
-                while ((idx = buf.indexOf("\n")) >= 0) {
-                  const line = buf.slice(0, idx).trim();
-                  buf = buf.slice(idx + 1);
-                  if (!line.startsWith("data:")) continue;
-                  const payload = line.slice(5).trim();
-                  if (!payload || payload === "[DONE]") continue;
-                  try {
-                    const obj = JSON.parse(payload) as {
-                      usage?: unknown;
-                      choices?: Array<{
-                        delta?: Record<string, unknown>;
-                      }>;
-                    };
-                    if (obj.usage) usage = obj.usage;
-                    const delta = obj.choices?.[0]?.delta;
-                    if (!delta) continue;
-                    for (const k of Object.keys(delta)) deltaKeys.add(k);
-                    const rc = typeof delta.reasoning_content === "string"
-                      ? delta.reasoning_content
-                      : typeof delta.reasoning === "string"
-                        ? delta.reasoning
-                        : typeof delta.thinking === "string"
-                          ? delta.thinking
-                          : "";
-                    if (rc) {
-                      if (firstThinkMs < 0) firstThinkMs = Date.now() - startedAt;
-                      think += rc;
-                    }
-                    if (typeof delta.content === "string" && delta.content) {
-                      if (firstContentMs < 0) firstContentMs = Date.now() - startedAt;
-                      content += delta.content;
-                    }
-                    if (Array.isArray(delta.tool_calls)) {
-                      for (const tc of delta.tool_calls as Array<{ function?: { name?: string } }>) {
-                        if (tc?.function?.name) toolNames.push(tc.function.name);
-                      }
-                    }
-                  } catch { /* 忽略非 JSON SSE 行 */ }
-                }
-              }
-              const rTok = (usage as { completion_tokens_details?: { reasoning_tokens?: number } } | null)
-                ?.completion_tokens_details?.reasoning_tokens ?? 0;
-              console.log("[think-trace]", JSON.stringify({
-                model: reqModel,
-                effort: reqEffort || "-",
-                ms: Date.now() - startedAt,
-                firstContentMs,
-                tools: toolNames.join(",") || "-",
-                thinkChars: think.length,
-                contentChars: content.length,
-                rTok,
-              }));
-            } catch { /* 观测失败不影响主链路 */ }
-          })();
-          return new Response(forSdk, {
+          const tapped = tapSseStream(resp.body, startedAt, (cap) => {
+            if (cap.think && cap.toolCallIds.length) {
+              for (const id of cap.toolCallIds) turnReasoning.set(id, cap.think);
+            }
+            const u = cap.usage as {
+              prompt_tokens?: number;
+              prompt_tokens_details?: { cached_tokens?: number };
+              completion_tokens_details?: { reasoning_tokens?: number };
+            } | null;
+            console.log("[think-trace]", JSON.stringify({
+              model: reqModel,
+              effort: reqEffort || "-",
+              replayed,
+              ms: Date.now() - startedAt,
+              firstContentMs: cap.firstContentMs,
+              tools: cap.toolNames.join(",") || "-",
+              inTok: u?.prompt_tokens ?? 0,
+              cachedTok: u?.prompt_tokens_details?.cached_tokens ?? 0,
+              rTok: u?.completion_tokens_details?.reasoning_tokens ?? 0,
+              thinkChars: cap.think.length,
+              contentChars: cap.content.length,
+            }));
+          });
+          return new Response(tapped, {
             status: resp.status,
             statusText: resp.statusText,
             headers: resp.headers,
