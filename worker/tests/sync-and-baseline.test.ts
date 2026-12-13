@@ -1,7 +1,7 @@
 // 同步追踪、能力基线、快照合并、结构化恢复状态与 query_workouts 过滤排序测试。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { diffNewWorkouts, formatSyncDiff, toolQueryWorkouts, type Row } from "../src/github.ts";
+import { diffNewWorkouts, formatSyncDiff, formatSyncSummary, toolQueryWorkouts, type Row } from "../src/github.ts";
 import { buildAbilityBaseline } from "../src/coachload.ts";
 import { buildSnapshot } from "../src/proactive.ts";
 import { isRecoveryProfile } from "../src/profile.ts";
@@ -56,6 +56,38 @@ test("diffNewWorkouts & formatSyncDiff：识别新增、去重与空新增文案
   assert.match(capped, /仅展示最新 15 条，其余 5 条已省略/);
   assert.doesNotMatch(capped, /2026-12-01 /);
   assert.match(capped, /2026-12-20 /);
+});
+
+test("formatSyncSummary：同场间歇合并为一行精简摘要，多场次按上限折叠", () => {
+  assert.match(formatSyncSummary([]), /暂无新增运动记录/);
+
+  // 1 段热身 + 4×300m 间歇（同一天、相邻间隔 <30 分钟）→ 合并成一行，不平铺 5 条原始明细
+  const baseUtc = 1797152986;
+  const intervalSession = [
+    makeRow({ id: "s1", date: "2026-12-13", start_utc: String(baseUtc), distance_m: "2400", duration_s: "895", avg_hr: "145" }),
+    makeRow({ id: "s2", date: "2026-12-13", start_utc: String(baseUtc + 1156), distance_m: "300", duration_s: "57", avg_hr: "165" }),
+    makeRow({ id: "s3", date: "2026-12-13", start_utc: String(baseUtc + 1318), distance_m: "300", duration_s: "82", avg_hr: "170" }),
+    makeRow({ id: "s4", date: "2026-12-13", start_utc: String(baseUtc + 1503), distance_m: "300", duration_s: "59", avg_hr: "174" }),
+    makeRow({ id: "s5", date: "2026-12-13", start_utc: String(baseUtc + 1651), distance_m: "300", duration_s: "85", avg_hr: "176" }),
+  ];
+  const oneLine = formatSyncSummary(intervalSession);
+  assert.equal(oneLine.split("\n").length, 1);
+  assert.match(oneLine, /^✅ 已同步 2026-12-13 跑步（5 段） 3\.60km 20分钟 均配 5'27[”"]\/km 均心率 151$/);
+
+  // 单场普通跑不显示“（1 段）”
+  const single = formatSyncSummary([
+    makeRow({ id: "r10", date: "2026-12-10", start_utc: "1796890000", distance_m: "10000", duration_s: "2510", avg_hr: "173" }),
+  ]);
+  assert.match(single, /^✅ 已同步 2026-12-10 跑步 10\.00km 42分钟 均配 4'11[”"]\/km 均心率 173$/);
+
+  // 多场次超过上限时折叠
+  const manyDays = Array.from({ length: 7 }, (_, i) =>
+    makeRow({ id: `d-${i}`, date: `2026-12-0${i + 1}`, start_utc: String(1796000000 + i * 86400) }));
+  const multi = formatSyncSummary(manyDays, 5);
+  assert.match(multi, /✅ 已同步 7 次训练：/);
+  assert.match(multi, /仅展示最新 5 次，其余 2 次已省略/);
+  assert.doesNotMatch(multi, /2026-12-01/);
+  assert.match(multi, /2026-12-07/);
 });
 
 test("buildAbilityBaseline：准确算出各距离最佳、最高心率与 E/T/I 区间", () => {

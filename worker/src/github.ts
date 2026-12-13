@@ -1260,6 +1260,47 @@ export function formatSyncDiff(added: Row[], maxItems = 15): string {
   return lines.join("\n");
 }
 
+/**
+ * 把同步新增的记录按同场次（session）合并为精简的 Telegram 回执摘要，
+ * 避免间歇跑（热身 + 多组 300m/400m）被平铺成一长串原始明细。
+ */
+export function formatSyncSummary(added: Row[], maxSessions = 5): string {
+  if (!added.length) return "✅ 小米云端同步完成，暂无新增运动记录。";
+  const sessions = mergeSessions(added);
+  if (!sessions.length) return formatSyncDiff(added, maxSessions);
+
+  const fmtLine = (s: (typeof sessions)[number]): string => {
+    const kind = grpOf(s.type || "");
+    const segs = s.ids.length > 1 ? `（${s.ids.length} 段）` : "";
+    const km = s.distance_m / 1000;
+    const dur = s.duration_s;
+    const dist = km >= 0.05 ? ` ${km.toFixed(2)}km` : "";
+    const min = dur > 0 ? ` ${Math.round(dur / 60)}分钟` : "";
+    const paceOrSpeed = km > 0 && dur > 0
+      ? (RUN_TYPES.includes(s.type || "")
+        ? ` 均配 ${fmtPace(dur / km)}`
+        : (s.type || "").includes("riding")
+          ? ` ${(km / (dur / 3600)).toFixed(1)}km/h`
+          : "")
+      : "";
+    const hr = s.avg_hr > 0 ? ` 均心率 ${Math.round(s.avg_hr)}` : "";
+    return `${s.date} ${kind}${segs}${dist}${min}${paceOrSpeed}${hr}`;
+  };
+
+  if (sessions.length === 1) {
+    return `✅ 已同步 ${fmtLine(sessions[0])}`;
+  }
+  const cap = Math.max(1, maxSessions);
+  const shown = sessions.length > cap ? sessions.slice(-cap) : sessions;
+  const rawNote = added.length !== sessions.length ? `（原始 ${added.length} 段）` : "";
+  const lines = [`✅ 已同步 ${sessions.length} 次训练${rawNote}：`];
+  if (sessions.length > cap) {
+    lines.push(`（仅展示最新 ${cap} 次，其余 ${sessions.length - cap} 次已省略）`);
+  }
+  for (const s of shown) lines.push(`- ${fmtLine(s)}`);
+  return lines.join("\n");
+}
+
 /** read_repo_file：读仓库里的文本文件（日报、文档、计划、CSV 都行）。 */
 export async function toolReadRepoFile(env: Env, file: string, maxChars = 6000): Promise<string> {
   const path = safeRepoPath(file);

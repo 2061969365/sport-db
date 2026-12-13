@@ -45,7 +45,7 @@ import {
 } from "./profile";
 import { toolFetchUrl, toolWeather, toolWebSearch } from "./web";
 import {
-  RUN_TYPES, WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff, formatWellnessLines,
+  RUN_TYPES, WORKOUT_TYPES, diffNewWorkouts, fetchLatestMiSyncRun, formatSyncDiff, formatSyncSummary, formatWellnessLines,
   invalidateAllDataCache, loadDailySummary, loadWellness, loadWorkoutSeriesRows, loadWorkouts,
   toolAppendWorkout, toolCompare, toolConfirmReview, toolDeleteWorkout, toolGetSummary, toolListDir,
   toolListReview, toolLogWellness, toolQueryWorkouts, toolReadRepoFile, toolRecords,
@@ -1522,7 +1522,7 @@ export class SportDbAgent extends Think<Env> {
       const after = await loadWorkouts(this.env, sql);
       await syncActivePlanWithWorkouts(this.env, after, bjToday(), sql).catch(() => null);
       const added = diffNewWorkouts(beforeIds, after, sinceDate);
-      let body = formatSyncDiff(added);
+      let body = formatSyncSummary(added);
 
       if (added.length > 0 && !isPaused(this.env)) {
         const hour = bjHour();
@@ -1550,7 +1550,7 @@ export class SportDbAgent extends Think<Env> {
             const review = await composeCoachNote(
               this.env,
               cfg,
-              `刚同步到 ${added.length} 条新训练：\n${formatSyncDiff(added)}`,
+              `刚同步到 ${added.length} 条新训练明细：\n${formatSyncDiff(added)}\n请结合每段数据用 2~3 句自然教练口吻复盘，不要逐条复述上面的原始明细。`,
               buildSnapshot(after, Date.now(), daily || undefined, {
                 activePlan,
                 wellness: formatWellnessLines(wellnessRows),
