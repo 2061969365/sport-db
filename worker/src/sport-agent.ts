@@ -4,7 +4,7 @@ import { Think } from "@cloudflare/think";
 import type { ThinkSession } from "@cloudflare/think";
 import { createCompactFunction } from "agents/sessions";
 import { callable } from "agents";
-import { tool } from "ai";
+import { tool, type ModelMessage } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
 import type { Env } from "./env";
@@ -17,8 +17,8 @@ import { pickReasoningEffort, type ReasoningEffort } from "./effort";
 import { injectTurnReasoning, stripTurnReasoning, tapSseStream } from "./reasoning";
 import { isPaused } from "./pause";
 import {
-  analyzeSignals, bjHour, bjMonday, buildSnapshot, bjToday, formatTodayCard,
-  pickRaceEveGoal, shouldSendWeeklyRecap, shouldStaySilent,
+  analyzeSignals, appendTurnTimeHint, bjClock, bjHour, bjMonday, buildSnapshot, bjToday, formatTodayCard,
+  pickRaceEveGoal, rulesFingerprint, shouldSendWeeklyRecap, shouldStaySilent,
 } from "./proactive";
 import { analyzeRunDecoupling, buildTrainingDiagnosis, formatKmSplitsBlock } from "./coachload";
 import {
@@ -93,6 +93,7 @@ async function composeCoachNote(
   const ep = cfg?.endpoint || env.VISION_ENDPOINT;
   const prompt =
     "你是他的跑步教练。现在你要主动给他发一条消息（不是回答提问）。\n"
+    + `现在时间：${bjClock()}（北京时间）\n`
     + `背景：\n${snapshot}\n` + (extra ? `\n${extra}\n` : "")
     + (history ? `\n你俩最近的实际对话（最后一条在下）：\n${history}\n` : "")
     + `\n今天触发的信号：${signal}\n\n`
@@ -374,6 +375,7 @@ export class SportDbAgent extends Think<Env> {
         }
       } catch { /* 菜单注册失败不影响主流程 */ }
     }
+    await this.ensurePromptFresh().catch(() => null);
   }
 
   /**
@@ -753,8 +755,9 @@ export class SportDbAgent extends Think<Env> {
     return COACH_SYS;
   }
 
-  async beforeTurn(ctx?: { tools?: Record<string, unknown> }) {
+  async beforeTurn(ctx?: { system?: string; messages?: ModelMessage[]; tools?: Record<string, unknown> }) {
     this.turnPendingButtons = [];
+    const fresh = await this.ensurePromptFresh().catch(() => ({ refreshed: false as const }));
     // 异步刷新模型配置：别的通道用 /model 改过，这里最多 30 秒后跟上。
     const cfg = await this.currentCfg();
     // 按最新一条用户消息动态决定思考档位（off/low/high/max）。
@@ -773,10 +776,21 @@ export class SportDbAgent extends Think<Env> {
     const activeTools = ctx?.tools
       ? Object.keys(ctx.tools).filter((k) => !WORKSPACE_TOOL_NAMES.has(k))
       : undefined;
+    let nextSystem: string | undefined;
+    if (fresh.refreshed && fresh.freshBase) {
+      const capMarker = "\n\nYou are running inside a Think agent.";
+      const idx = typeof ctx?.system === "string" ? ctx.system.indexOf(capMarker) : -1;
+      nextSystem = idx >= 0 ? `${fresh.freshBase.trimEnd()}${ctx!.system!.slice(idx)}` : fresh.freshBase;
+    }
+    const nextMessages = Array.isArray(ctx?.messages)
+      ? (appendTurnTimeHint(ctx.messages, Date.now(), { stripReminder: Boolean(fresh.refreshed && fresh.freshBase) }) as ModelMessage[])
+      : undefined;
     this.startTgProgress(reasoningEffort);
     return {
       model: this.buildModel(cfg, reasoningEffort),
       ...(activeTools ? { activeTools } : {}),
+      ...(nextSystem ? { system: nextSystem } : {}),
+      ...(nextMessages ? { messages: nextMessages } : {}),
     };
   }
 
@@ -1219,6 +1233,31 @@ export class SportDbAgent extends Think<Env> {
 
   private getLastReviewedWorkoutId(): string {
     return this.getBotMeta("last_reviewed_workout_id");
+  }
+
+  /**
+   * 跨天或 RULES_BLOCK 变更后刷新 Think 冻结的系统提示词，确保新部署和跨午夜会话无需 /reset 即可拿到当天日期与最新快照。
+   */
+  private async ensurePromptFresh(): Promise<{ refreshed: boolean; freshBase?: string }> {
+    try {
+      const today = bjToday();
+      const rulesSig = rulesFingerprint(RULES_BLOCK);
+      if (
+        this.getBotMeta("prompt_frozen_date") === today
+        && this.getBotMeta("prompt_rules_hash") === rulesSig
+      ) {
+        return { refreshed: false };
+      }
+      const freshBase = await this.context.refreshSystemPrompt();
+      if (freshBase.includes(`今天：${today}`)) {
+        this.setBotMeta("prompt_frozen_date", today);
+        this.setBotMeta("prompt_rules_hash", rulesSig);
+      }
+      return { refreshed: true, freshBase };
+    } catch (e) {
+      console.error("[prompt-refresh-fail]", e instanceof Error ? e.message : String(e));
+      return { refreshed: false };
+    }
   }
 
   /**
@@ -1922,26 +1961,31 @@ export class SportDbAgent extends Think<Env> {
         ? {
           ...repoBlock("user_profile", PROFILE_PATH, PROFILE_SEED),
           description: "跑者结构化长期画像（存在 profile/user_profile.md）：基础信息、当前训练阶段与目标、伤病限制、训练条件。按分区维护，只记用户亲口确认的事实，标「待确认」的项不可脑补。",
+          whenChanged: "remind" as const,
         }
         : {
           label: "user_profile",
           description: "跑者长期画像：基础信息、目标、伤病史、训练条件。用户提到相关事实时用 set_context 更新。",
           maxTokens: 1500,
+          whenChanged: "remind" as const,
         },
       shared
         ? {
           ...repoBlock("coaching_notes", NOTES_PATH, NOTES_SEED),
           description: "短期教练备忘（存在 profile/coaching_notes.md）：最多 5 条带 [YYYY-MM-DD] 的近期跟进项；过期的直接删掉替换，禁止写规则和长流水账。",
+          whenChanged: "remind" as const,
         }
         : {
           label: "coaching_notes",
           description: "短期教练备忘：最多 5 条带日期的近期跟进项，过期的直接删掉。",
           maxTokens: 1500,
+          whenChanged: "remind" as const,
         },
       {
         label: "data_snapshot",
         description: "实时数据快照（每轮自动刷新）：今天日期星期、本周/上周/近7天/近30天/近4周跑量、负荷与心率区间占比、能力基线、当前活跃计划、近期主观体感/伤痛流水、合并后的最近5次训练（含强度标签）、体重与设备日报、数据质量。",
         maxTokens: 1800,
+        whenChanged: "remind" as const,
         provider: {
           get: async () => {
             try {

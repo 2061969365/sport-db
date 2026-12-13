@@ -31,6 +31,104 @@ export function bjWeekday(now = Date.now()): string {
   return CN[new Date(now + 8 * 36e5).getUTCDay()];
 }
 
+/** 北京时间时段（凌晨/早上/上午/中午/下午/晚上/深夜）。 */
+export function bjTimePeriod(hour: number): string {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  if (h <= 4) return "凌晨";
+  if (h <= 8) return "早上";
+  if (h <= 11) return "上午";
+  if (h <= 13) return "中午";
+  if (h <= 17) return "下午";
+  if (h <= 21) return "晚上";
+  return "深夜";
+}
+
+/** 北京时间完整时钟：YYYY-MM-DD 周X HH:MM（时段）。 */
+export function bjClock(now = Date.now()): string {
+  const d = new Date(now + 8 * 36e5);
+  const date = d.toISOString().slice(0, 10);
+  const wd = CN[d.getUTCDay()];
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${date} ${wd} ${hh}:${mm}（${bjTimePeriod(d.getUTCHours())}）`;
+}
+
+/** 每轮附在用户消息末尾的实时时间提示（不落库、不破坏前缀缓存）。 */
+export function formatCurrentTimeNote(now = Date.now()): string {
+  return `[当前时间：${bjClock(now)} 北京时间；如与更早对话里的“今天/明天”冲突，一律以当前时间为准]`;
+}
+
+const THINK_REMINDER_PREFIX = "These context blocks changed after the system prompt was written.";
+
+/**
+ * 不可变地向最后一条用户消息追加当前北京时间提示；
+ * 若刚在同轮刷新过 system prompt，可传 stripReminder=true 剔除 Think 重复拼接的提醒块。
+ */
+export function appendTurnTimeHint(
+  messages: unknown[],
+  now = Date.now(),
+  opts?: { stripReminder?: boolean },
+): unknown[] {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  const lastIdx = messages.length - 1;
+  const last = messages[lastIdx];
+  if (!last || typeof last !== "object") return messages;
+  const msg = last as { role?: unknown; content?: unknown };
+  if (msg.role !== "user") return messages;
+
+  const note = formatCurrentTimeNote(now);
+  const notePart = { type: "text", text: note };
+
+  if (typeof msg.content === "string") {
+    if (msg.content.includes("[当前时间：")) return messages;
+    const nextLast = {
+      ...(msg as Record<string, unknown>),
+      content: [
+        { type: "text", text: msg.content },
+        notePart,
+      ],
+    };
+    return [...messages.slice(0, lastIdx), nextLast];
+  }
+
+  if (Array.isArray(msg.content)) {
+    let parts = msg.content.slice();
+    if (opts?.stripReminder) {
+      parts = parts.filter((p) => {
+        if (!p || typeof p !== "object") return true;
+        const part = p as { type?: unknown; text?: unknown };
+        if (part.type === "text" && typeof part.text === "string") {
+          return !part.text.startsWith(THINK_REMINDER_PREFIX);
+        }
+        return true;
+      });
+    }
+    const alreadyHas = parts.some((p) => {
+      if (!p || typeof p !== "object") return false;
+      const part = p as { type?: unknown; text?: unknown };
+      return part.type === "text" && typeof part.text === "string" && part.text.includes("[当前时间：");
+    });
+    if (!alreadyHas) parts.push(notePart);
+    const nextLast = {
+      ...(msg as Record<string, unknown>),
+      content: parts,
+    };
+    return [...messages.slice(0, lastIdx), nextLast];
+  }
+
+  return messages;
+}
+
+/** 计算 RULES_BLOCK 的 FNV-1a 32-bit 指纹，用于检测规则变更并触发自动刷新。 */
+export function rulesFingerprint(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `v1-${text.length}-${(hash >>> 0).toString(36)}`;
+}
+
 function fmtPace(secPerKm: number): string {
   if (!Number.isFinite(secPerKm) || secPerKm <= 0) return "—";
   const rounded = Math.round(secPerKm);
