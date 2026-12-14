@@ -3207,5 +3207,6 @@ date,tag,key,time_utc,time_beijing,uid_hash,sid_hash,update_utc,value_json
 2026-12-13,daily_report,heart_rate,1797134400,2026-12-13 12:00:00 +08:00,,610037c4,,"{""avg_hr"":120,""min_hr"":69,""max_hr"":189}"
 2026-12-13,daily_report,sleep,1797120000,2026-12-13 08:00:00 +08:00,,37a8eec1,,"{""avg_hr"":0,""avg_spo2"":0,""day_sleep_evaluation"":3,""segment_details"":[{""bedtime"":1797157620,""sleep_deep_duration"":0,""duration"":37,""sleep_light_duration"":0,""timezone"":32,""awake_count"":0,""sleep_awake_duration"":0,""wake_up_time"":1797159840}],""long_sleep_evaluation"":0,""sleep_awake_duration"":0,""sleep_deep_duration"":0,""sleep_light_duration"":0,""sleep_score"":40,""sleep_stage"":5,""total_duration"":37}"
 2026-12-13,daily_report,steps,1797134400,2026-12-13 12:00:00 +08:00,,610037c4,,"{""steps"":10232,""distance"":6075,""calories"":467.5}"
-2026-12-14,daily_report,calories,1797220800,2026-12-14 12:00:00 +08:00,,610037c4,,"{""calories"":55}"
-2026-12-14,daily_report,steps,1797220800,2026-12-14 12:00:00 +08:00,,610037c4,,"{""steps"":1378,""distance"":811,""calories"":55.1}"
+2026-12-14,daily_report,calories,1797220800,2026-12-14 12:00:00 +08:00,,610037c4,,"{""calories"":351}"
+2026-12-14,daily_report,heart_rate,1797220800,2026-12-14 12:00:00 +08:00,,610037c4,,"{""avg_hr"":108,""min_hr"":88,""max_hr"":129}"
+2026-12-14,daily_report,steps,1797220800,2026-12-14 12:00:00 +08:00,,610037c4,,"{""steps"":8281,""distance"":4899,""calories"":350.9}"
