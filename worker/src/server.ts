@@ -331,6 +331,8 @@ export default {
             // 记进 review，后台会自动重新提交给模型读，用户不用重发。
             await writeReviewItem(env, saved.imgPath, mid, `提交失败：${(e as Error).message}`, `tg:${chatId}`)
               .catch(() => null);
+            const retryAgent = (await getAgentByName(env.SportDbAgent, `tg-${chatId}`)) as unknown as SportDbAgent;
+            await retryAgent.scheduleVisionRetry(180).catch(() => null);
             await tgSend(env, chatId,
               `图已存好，但这会儿没能识别（${(e as Error).message}）。我会在后台自动重试，成功就告诉你，不用重发。`);
           }

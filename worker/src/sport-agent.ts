@@ -358,12 +358,28 @@ export class SportDbAgent extends Think<Env> {
   }
 
   async onStart(): Promise<void> {
-    await this.currentCfg(true).catch(() => null);
-    await this.restoreReminders().catch(() => null);
-    // 收图失败的后台重试：只在长期通道实例（tg-/fs-）上挂载，避免临时 pwa-* 会话白耗调度与配额。
-    if (!isPaused(this.env) && (this.name.startsWith("tg-") || this.name.startsWith("fs-"))) {
-      await this.scheduleEvery(900, "visionRetry", { v: 1 }).catch(() => null);
+    const isPushChannel = this.name.startsWith("tg-") || this.name.startsWith("fs-");
+    if (!isPushChannel) {
+      // 清理历史遗留在临时 pwa-* 会话上的后台周期任务，阻止空转耗尽 DO SQLite 每日写入配额。
+      try {
+        for (const s of await this.listSchedules()) {
+          if (s.callback === "visionRetry" || s.callback === "proactiveCheck") {
+            await this.cancelSchedule(s.id).catch(() => null);
+          }
+        }
+      } catch { /* 忽略 */ }
+      return;
     }
+    // 卸载旧版 24×7 每 15 分钟空转的 visionRetry 周期定时器（改为收图失败按需单次调度 + proactiveCheck 兜底）。
+    try {
+      for (const s of await this.listSchedules()) {
+        if (s.callback === "visionRetry" && (s as { type?: string }).type === "interval") {
+          await this.cancelSchedule(s.id).catch(() => null);
+        }
+      }
+    } catch { /* 忽略 */ }
+    await this.currentCfg(false).catch(() => null);
+    await this.restoreReminders().catch(() => null);
     // 幂等注册 Telegram 快捷命令菜单（按版本键只执行一次，v2 新增 /today）
     if (this.name.startsWith("tg-") && this.env.TG_BOT_TOKEN) {
       try {
@@ -379,18 +395,20 @@ export class SportDbAgent extends Think<Env> {
   }
 
   /**
-   * 每 15 分钟扫一遍 review：
+   * 按需扫一遍 review（由收图失败单次调度或 6 小时主动自查顺带触发，不再 24×7 每 15 分钟空转）：
    * - "提交失败"的（新链路：图交给模型读）→ 重新提交一次多模态消息给模型；
    * - 老式"识图接口失败"的 → 走代码识图兜底。
-   * 这样用户不用因为网关抖动而重发截图。
    */
   async visionRetry(): Promise<void> {
+    if (!(this.name.startsWith("tg-") || this.name.startsWith("fs-"))) return;
     const env = this.env;
     if (isPaused(env)) return;
     const results = await autoRetryReviews(env, 1).catch(() => []);
+    let hasPending = false;
     for (const r of results) {
       const chat = String(r.chat || "");
       if (!r.ok) {
+        hasPending = true;
         // 待重新提交的：把图取回来，当消息部件再丢给模型
         if (!/待重新提交/.test(r.text)) continue;
         const meta = await ghGetFile(env, r.path).catch(() => null);
@@ -413,6 +431,7 @@ export class SportDbAgent extends Think<Env> {
           // 提交成功 ≠ 入库成功：turn 是异步的，失败会走 onChatError。
           // 先记下来，等 onChatResponse 确认成功再删，避免网关抖动时静默丢图。
           this.pendingReviewDeletes.push(r.path);
+          hasPending = false;
         }
         continue;
       }
@@ -422,6 +441,23 @@ export class SportDbAgent extends Think<Env> {
       this.sql`CREATE TABLE IF NOT EXISTS vision_retry_log (path TEXT PRIMARY KEY, at INTEGER, ok INTEGER)`;
       this.sql`INSERT OR REPLACE INTO vision_retry_log(path, at, ok) VALUES (${r.path}, ${Date.now()}, 1)`;
     }
+    if (hasPending) {
+      const streak = Number(this.getBotMeta("vision_retry_streak") || "0") + 1;
+      this.setBotMeta("vision_retry_streak", String(streak));
+      if (streak < 4) {
+        await this.schedule(900, "visionRetry", { v: 1 }, { idempotent: true }).catch(() => null);
+      }
+    } else if (this.getBotMeta("vision_retry_streak")) {
+      this.setBotMeta("vision_retry_streak", "0");
+    }
+  }
+
+  /** 收图失败写入 review 后按需挂一次后台补录定时器（默认 3 分钟后重试，避免平时空转）。 */
+  @callable()
+  async scheduleVisionRetry(delaySec = 180): Promise<void> {
+    if (isPaused(this.env) || !(this.name.startsWith("tg-") || this.name.startsWith("fs-"))) return;
+    this.setBotMeta("vision_retry_streak", "0");
+    await this.schedule(Math.max(30, delaySec), "visionRetry", { v: 1 }, { idempotent: true }).catch(() => null);
   }
 
   /** 构建模型实例（配置参数化，/model 切换后立即生效）。 */
@@ -1093,10 +1129,19 @@ export class SportDbAgent extends Think<Env> {
    * 由 onStart() 调用。
    */
   private async restoreReminders(): Promise<void> {
+    if (this.getBotMeta("reminders_restored_v1") === "1") return;
     try {
       const file = await readStateJson<{ reminders?: ReminderState[] }>(this.env, REMINDERS_PATH);
+      if (!file) {
+        // 没配状态备份或文件尚不存在，标记已检查避免每次冷唤醒重复打 GitHub
+        this.setBotMeta("reminders_restored_v1", "1");
+        return;
+      }
       const items = Array.isArray(file?.reminders) ? file!.reminders! : [];
-      if (!items.length) return;
+      if (!items.length) {
+        this.setBotMeta("reminders_restored_v1", "1");
+        return;
+      }
       // 只恢复属于本会话的（this.name）：别的通道的提醒由它们自己恢复
       const { arm, drop, keep } = rearmPlan(items, Date.now(), this.name);
       this.sql`CREATE TABLE IF NOT EXISTS reminders(id TEXT PRIMARY KEY, when_spec TEXT, text TEXT, kind TEXT, at INTEGER)`;
@@ -1131,6 +1176,7 @@ export class SportDbAgent extends Think<Env> {
       }
       void keep;
       if (changed) await this.persistReminders();
+      this.setBotMeta("reminders_restored_v1", "1");
       console.log(`[reminder-restore] 恢复 ${arm.length} 条，清理 ${drop.length} 条`);
     } catch (e) {
       console.error("[reminder-restore-fail]", e instanceof Error ? e.message : String(e));
@@ -1186,8 +1232,9 @@ export class SportDbAgent extends Think<Env> {
     this.armProactive();
   }
 
-  /** 挂上主动自查（幂等：同 callback+间隔+payload 只会存在一条）。 */
+  /** 挂上主动自查（幂等：只在长期推送通道 tg-/fs- 挂载，禁止在 pwa-* 临时会话上挂定时器）。 */
   private armProactive(): void {
+    if (!(this.name.startsWith("tg-") || this.name.startsWith("fs-"))) return;
     try {
       void this.scheduleEvery(6 * 3600, "proactiveCheck", { v: 1 })
         .catch((e) => console.error("[proactive-arm-fail]", String(e).slice(0, 120)));
@@ -1266,7 +1313,16 @@ export class SportDbAgent extends Think<Env> {
    */
   async proactiveCheck(): Promise<string> {
     try {
+      if (!(this.name.startsWith("tg-") || this.name.startsWith("fs-"))) {
+        for (const s of await this.listSchedules().catch(() => [])) {
+          if (s.callback === "proactiveCheck" || s.callback === "visionRetry") {
+            await this.cancelSchedule(s.id).catch(() => null);
+          }
+        }
+        return "non-push";
+      }
       if (isPaused(this.env)) return "paused";
+      await this.visionRetry().catch(() => null);
       const tv = this.sql`SELECT channel, chat_id FROM reply_target WHERE slot = 'current'` as
         { channel?: string; chat_id?: string }[];
       const channel = tv[0]?.channel || "";

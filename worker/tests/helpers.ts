@@ -28,7 +28,11 @@ export function makeSql() {
       return row ? [{ ...row }] : [];
     }
     if (q.startsWith("INSERT OR REPLACE")) {
-      mem.set(values[0], { text: values[1], sha: values[2], updated_at: values[3], at: values[3] });
+      if (values.length >= 4) {
+        mem.set(values[0], { text: values[1], sha: values[2], updated_at: values[3], at: values[3] });
+      } else {
+        mem.set(values[0], { text: values[1], sha: "", updated_at: values[2], at: values[2] });
+      }
       return [];
     }
     if (q.startsWith("DELETE")) {

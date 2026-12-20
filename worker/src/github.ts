@@ -44,42 +44,84 @@ export type SqlTag = (
   ...values: unknown[]
 ) => Array<Record<string, unknown>>;
 
-// Actions 写入后靠这里读；60s 让新数据最多 1 分钟可见（原来 300s 太久）。
-const CACHE_TTL_MS = 60_000;
+// 当年活跃文件 5 分钟缓存（所有写路径与 pollMiSync 都会主动清缓存）；历史年份 CSV 缓存 24 小时。
+const CACHE_TTL_MS = 5 * 60_000;
+const PAST_YEAR_CACHE_TTL_MS = 24 * 3600_000;
+// 远端内容/sha 完全未变时，24 小时内不再重复向 DO SQLite 写大文本行（省 rows_written 配额）。
+const SQLITE_REWRITE_GAP_MS = 24 * 3600_000;
+const verifiedAtBySql = new WeakMap<object, Map<string, number>>();
+
+function cacheTtlForPath(path: string): number {
+  const m = /^data\/(?:workouts|daily|series)\/(\d{4})\.csv$/.exec(path);
+  if (m && Number(m[1]) < new Date().getUTCFullYear()) return PAST_YEAR_CACHE_TTL_MS;
+  return CACHE_TTL_MS;
+}
+
+function getMemVerifiedAt(sql: SqlTag | undefined, path: string): number {
+  if (!sql) return 0;
+  return verifiedAtBySql.get(sql as unknown as object)?.get(path) || 0;
+}
+
+function setMemVerifiedAt(sql: SqlTag | undefined, path: string, at: number): void {
+  if (!sql) return;
+  const key = sql as unknown as object;
+  let m = verifiedAtBySql.get(key);
+  if (!m) {
+    m = new Map<string, number>();
+    verifiedAtBySql.set(key, m);
+  }
+  if (at > 0) m.set(path, at);
+  else m.delete(path);
+}
 
 function ensureCache(sql?: SqlTag): void {
   if (!sql) return;
   sql`CREATE TABLE IF NOT EXISTS csv_cache (path TEXT PRIMARY KEY, text TEXT, sha TEXT, updated_at INTEGER)`;
 }
 
-/** 读年文件：缓存命中（60s）直接用，否则 Contents API 拉取并回填。
+/** 读年文件：缓存命中直接用，否则 Contents API 拉取；若远端 sha/内容未变则跳过重复写 SQLite。
  *  注意：写路径（update）必须用 ghGetFile 拿新鲜 sha，不能吃缓存。 */
 async function cachedGetFile(
   env: Env, sql: SqlTag | undefined, path: string,
 ): Promise<{ text: string; sha: string } | null> {
-  let stale: { text: string; sha: string } | null = null;
+  const ttl = cacheTtlForPath(path);
+  let stale: { text: string; sha: string; updatedAt: number } | null = null;
   if (sql) {
     try {
       ensureCache(sql);
       const hit = sql`SELECT text, sha, updated_at FROM csv_cache WHERE path = ${path}` as
         { text: string; sha: string; updated_at: number }[];
       if (hit.length) {
-        stale = { text: hit[0].text, sha: hit[0].sha || "" };
-        if (Date.now() - hit[0].updated_at < CACHE_TTL_MS) {
+        const hitAt = Number(hit[0].updated_at) || 0;
+        const freshAt = Math.max(hitAt, getMemVerifiedAt(sql, path));
+        stale = { text: hit[0].text, sha: hit[0].sha || "", updatedAt: hitAt };
+        if (Date.now() - freshAt < ttl) {
           // 空文本 = 之前确认过 404（CSV 不可能真空）。
-          return hit[0].text ? stale : null;
+          return hit[0].text ? { text: stale.text, sha: stale.sha } : null;
         }
       }
     } catch { /* 缓存坏了就当 miss */ }
   }
 
   const r = await ghGetFileResult(env, path);
+  const now = Date.now();
   if (r.kind === "ok") {
     if (sql) {
-      try {
-        ensureCache(sql);
-        sql`INSERT OR REPLACE INTO csv_cache(path, text, sha, updated_at) VALUES (${path}, ${r.text}, ${r.sha}, ${Date.now()})`;
-      } catch { /* 缓存写失败不影响主流程 */ }
+      const unchanged = Boolean(
+        stale
+        && stale.text === r.text
+        && stale.sha === r.sha
+        && now - stale.updatedAt < SQLITE_REWRITE_GAP_MS,
+      );
+      if (unchanged) {
+        setMemVerifiedAt(sql, path, now);
+      } else {
+        try {
+          ensureCache(sql);
+          sql`INSERT OR REPLACE INTO csv_cache(path, text, sha, updated_at) VALUES (${path}, ${r.text}, ${r.sha}, ${now})`;
+          setMemVerifiedAt(sql, path, 0);
+        } catch { /* 缓存写失败不影响主流程 */ }
+      }
     }
     return { text: r.text, sha: r.sha };
   }
@@ -87,22 +129,34 @@ async function cachedGetFile(
     // 只有确认 404 才写空文本负缓存。DNS/TLS/超时/5xx 绝不能走这里，
     // 否则整整一年的数据会静默“消失”（快照/统计全错）。
     if (sql) {
-      try {
-        ensureCache(sql);
-        sql`INSERT OR REPLACE INTO csv_cache(path, text, sha, updated_at) VALUES (${path}, ${""}, ${""}, ${Date.now()})`;
-      } catch { /* 忽略 */ }
+      const unchanged404 = Boolean(
+        stale
+        && stale.text === ""
+        && stale.sha === ""
+        && now - stale.updatedAt < SQLITE_REWRITE_GAP_MS,
+      );
+      if (unchanged404) {
+        setMemVerifiedAt(sql, path, now);
+      } else {
+        try {
+          ensureCache(sql);
+          sql`INSERT OR REPLACE INTO csv_cache(path, text, sha, updated_at) VALUES (${path}, ${""}, ${""}, ${now})`;
+          setMemVerifiedAt(sql, path, 0);
+        } catch { /* 忽略 */ }
+      }
     }
     return null;
   }
 
   console.error("[gh-cache-read-fail]", path, r.message.slice(0, 120));
   // 网络/鉴权失败：有旧缓存就吃 stale（忽略 TTL），没有才抛错——绝不返回空文本。
-  if (stale) return stale.text ? stale : null;
+  if (stale) return stale.text ? { text: stale.text, sha: stale.sha } : null;
   throw new Error(r.message.startsWith("GitHub读") ? r.message : `GitHub读 ${path} 失败：${r.message}`);
 }
 
 function invalidateCache(sql: SqlTag | undefined, path: string): void {
   if (!sql) return;
+  setMemVerifiedAt(sql, path, 0);
   try {
     sql`DELETE FROM csv_cache WHERE path = ${path}`;
   } catch { /* 忽略 */ }
@@ -111,6 +165,7 @@ function invalidateCache(sql: SqlTag | undefined, path: string): void {
 /** 清空所有运动/日报 CSV 缓存（用于 Actions 同步完成后强制读最新数据）。 */
 export function invalidateAllDataCache(sql?: SqlTag): void {
   if (!sql) return;
+  verifiedAtBySql.delete(sql as unknown as object);
   try {
     sql`DELETE FROM csv_cache WHERE path LIKE 'data/workouts/%' OR path LIKE 'data/daily/%'`;
   } catch { /* 忽略 */ }

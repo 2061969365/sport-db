@@ -14,7 +14,9 @@ const UA_BROWSER =
   + "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
 export const MODELCFG_PATH = "config/model.json";
-const CACHE_TTL_MS = 30_000;
+const CACHE_TTL_MS = 10 * 60_000;
+const SQLITE_REWRITE_GAP_MS = 24 * 3600_000;
+const verifiedCfgAtBySql = new WeakMap<object, number>();
 
 export interface ModelCfg {
   /** 网关 chat/completions 地址 */
@@ -61,19 +63,24 @@ function normalize(raw: unknown, fallback: ModelCfg): ModelCfg | null {
 /** 读配置：仓里有就用仓里的，否则用 wrangler.toml 的默认值。 */
 export async function loadCfg(env: Env, sql?: SqlTag, force = false): Promise<LoadedCfg> {
   const fallback = defaultCfg(env);
+  let staleRow: { text: string; updated_at: number } | null = null;
   if (sql && !force) {
     try {
       sql`CREATE TABLE IF NOT EXISTS cfg_cache (path TEXT PRIMARY KEY, text TEXT, updated_at INTEGER)`;
       const rows = sql`SELECT text, updated_at FROM cfg_cache WHERE path = ${MODELCFG_PATH}` as
         { text: string; updated_at: number }[];
-      if (rows.length && Date.now() - rows[0].updated_at < CACHE_TTL_MS) {
-        try {
-          const j = JSON.parse(rows[0].text || "{}") as { cfg?: unknown; source?: string; savedAt?: number; by?: string };
-          const cfg = normalize(j.cfg, fallback);
-          if (cfg) {
-            return { cfg, source: (j.source as "repo" | "env") || "repo", savedAt: j.savedAt, by: j.by };
-          }
-        } catch { /* 缓存坏了就当没有 */ }
+      if (rows.length) {
+        staleRow = { text: rows[0].text || "", updated_at: Number(rows[0].updated_at) || 0 };
+        const freshAt = Math.max(staleRow.updated_at, verifiedCfgAtBySql.get(sql as unknown as object) || 0);
+        if (Date.now() - freshAt < CACHE_TTL_MS) {
+          try {
+            const j = JSON.parse(staleRow.text || "{}") as { cfg?: unknown; source?: string; savedAt?: number; by?: string };
+            const cfg = normalize(j.cfg, fallback);
+            if (cfg) {
+              return { cfg, source: (j.source as "repo" | "env") || "repo", savedAt: j.savedAt, by: j.by };
+            }
+          } catch { /* 缓存坏了就当没有 */ }
+        }
       }
     } catch { /* 缓存不可用不影响 */ }
   }
@@ -94,9 +101,17 @@ export async function loadCfg(env: Env, sql?: SqlTag, force = false): Promise<Lo
     out = { cfg: fallback, source: "env" };
   }
   if (sql) {
-    try {
-      sql`INSERT OR REPLACE INTO cfg_cache(path, text, updated_at) VALUES (${MODELCFG_PATH}, ${JSON.stringify(out)}, ${Date.now()})`;
-    } catch { /* 忽略 */ }
+    const nextJson = JSON.stringify(out);
+    const now = Date.now();
+    if (!force && staleRow && staleRow.text === nextJson && now - staleRow.updated_at < SQLITE_REWRITE_GAP_MS) {
+      verifiedCfgAtBySql.set(sql as unknown as object, now);
+    } else {
+      try {
+        sql`CREATE TABLE IF NOT EXISTS cfg_cache (path TEXT PRIMARY KEY, text TEXT, updated_at INTEGER)`;
+        sql`INSERT OR REPLACE INTO cfg_cache(path, text, updated_at) VALUES (${MODELCFG_PATH}, ${nextJson}, ${now})`;
+        verifiedCfgAtBySql.delete(sql as unknown as object);
+      } catch { /* 忽略 */ }
+    }
   }
   return out;
 }
@@ -116,6 +131,7 @@ export async function saveCfg(
   await ghPutFile(env, MODELCFG_PATH, JSON.stringify(payload, null, 1), old?.sha || "",
     `bot: 模型配置改为 ${merged.model}@${new URL(merged.endpoint).host}`);
   if (sql) {
+    verifiedCfgAtBySql.delete(sql as unknown as object);
     try {
       sql`DELETE FROM cfg_cache WHERE path = ${MODELCFG_PATH}`;
     } catch { /* 忽略 */ }
@@ -138,6 +154,7 @@ export async function resetCfg(env: Env, sql?: SqlTag): Promise<ModelCfg> {
     }).catch(() => null);
   }
   if (sql) {
+    verifiedCfgAtBySql.delete(sql as unknown as object);
     try {
       sql`DELETE FROM cfg_cache WHERE path = ${MODELCFG_PATH}`;
     } catch { /* 忽略 */ }

@@ -10,7 +10,9 @@
 import type { Env } from "./env.ts";
 import { ghGetFile, ghPutFile, type SqlTag } from "./github.ts";
 
-const TTL_MS = 60_000;
+const TTL_MS = 5 * 60_000;
+const SQLITE_REWRITE_GAP_MS = 24 * 3600_000;
+const verifiedAtBySql = new WeakMap<object, Map<string, number>>();
 
 interface Cached {
   text: string;
@@ -18,15 +20,31 @@ interface Cached {
   at: number;
 }
 
-function readCache(sql: SqlTag | undefined, path: string): Cached | null {
+function getMemVerifiedAt(sql: SqlTag | undefined, path: string): number {
+  if (!sql) return 0;
+  return verifiedAtBySql.get(sql as unknown as object)?.get(path) || 0;
+}
+
+function setMemVerifiedAt(sql: SqlTag | undefined, path: string, at: number): void {
+  if (!sql) return;
+  const key = sql as unknown as object;
+  let m = verifiedAtBySql.get(key);
+  if (!m) {
+    m = new Map<string, number>();
+    verifiedAtBySql.set(key, m);
+  }
+  if (at > 0) m.set(path, at);
+  else m.delete(path);
+}
+
+function readRawCache(sql: SqlTag | undefined, path: string): Cached | null {
   if (!sql) return null;
   try {
     sql`CREATE TABLE IF NOT EXISTS profile_cache (path TEXT PRIMARY KEY, text TEXT, sha TEXT, updated_at INTEGER)`;
     const rows = sql`SELECT text, sha, updated_at FROM profile_cache WHERE path = ${path}` as
       { text: string; sha: string; updated_at: number }[];
     if (!rows.length) return null;
-    if (Date.now() - rows[0].updated_at > TTL_MS) return null;
-    return { text: rows[0].text, sha: rows[0].sha, at: rows[0].updated_at };
+    return { text: rows[0].text, sha: rows[0].sha || "", at: Number(rows[0].updated_at) || 0 };
   } catch {
     return null;
   }
@@ -37,11 +55,13 @@ function writeCache(sql: SqlTag | undefined, path: string, text: string, sha: st
   try {
     sql`CREATE TABLE IF NOT EXISTS profile_cache (path TEXT PRIMARY KEY, text TEXT, sha TEXT, updated_at INTEGER)`;
     sql`INSERT OR REPLACE INTO profile_cache(path, text, sha, updated_at) VALUES (${path}, ${text}, ${sha}, ${Date.now()})`;
+    setMemVerifiedAt(sql, path, 0);
   } catch { /* 缓存失败不影响主流程 */ }
 }
 
 function dropCache(sql: SqlTag | undefined, path: string): void {
   if (!sql) return;
+  setMemVerifiedAt(sql, path, 0);
   try {
     sql`DELETE FROM profile_cache WHERE path = ${path}`;
   } catch { /* 忽略 */ }
@@ -54,7 +74,7 @@ export interface ProfileProvider {
 
 /**
  * 仓库文件版画像 provider。
- * 读：60s 缓存 → GitHub；文件不存在时给种子文案（好让模型知道可以往里写什么）。
+ * 读：5min 缓存 → GitHub；远端内容未变时跳过重复写 SQLite；文件不存在时给种子文案。
  * 写：带上 sha 乐观锁写回，冲突时重读重试一次。
  */
 export function repoProfileProvider(
@@ -62,13 +82,27 @@ export function repoProfileProvider(
 ): ProfileProvider {
   return {
     async get(): Promise<string | null> {
-      const hit = readCache(sql, path);
-      if (hit) return hit.text || seed;
+      const stale = readRawCache(sql, path);
+      if (stale && Date.now() - Math.max(stale.at, getMemVerifiedAt(sql, path)) <= TTL_MS) {
+        return stale.text || seed;
+      }
       const g = await ghGetFile(env, path).catch(() => null);
       if (g) {
-        writeCache(sql, path, g.text, g.sha);
+        const now = Date.now();
+        const unchanged = Boolean(
+          stale
+          && stale.text === g.text
+          && (!stale.sha || stale.sha === g.sha)
+          && now - stale.at < SQLITE_REWRITE_GAP_MS,
+        );
+        if (unchanged) {
+          setMemVerifiedAt(sql, path, now);
+        } else {
+          writeCache(sql, path, g.text, g.sha);
+        }
         return g.text || seed;
       }
+      if (stale?.text) return stale.text;
       return seed;
     },
     async set(content: string): Promise<void> {
