@@ -61,6 +61,8 @@ test("pickReasoningEffort：机械口令与速查用 off，常规/带图用 low�
   assert.equal(pickReasoningEffort("帮我出个下周训练计划"), "high");
   assert.equal(pickReasoningEffort("跑完右腰有点隐隐作痛"), "high");
   assert.equal(pickReasoningEffort("复盘一下昨天那场 5 公里"), "high");
+  assert.equal(pickReasoningEffort("今天好累啊，完全不想动"), "low");
+  assert.equal(pickReasoningEffort("最近跑完总是很累，正常吗"), "high");
 });
 
 test("server.ts 与 sport-agent.ts：已接入 /profile 命令、TG 菜单注册与即时 typing", () => {

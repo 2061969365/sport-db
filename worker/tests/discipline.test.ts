@@ -14,8 +14,8 @@ test("底线还在：预览确认、不编数字、安全优先、工具边界",
   assert.match(SRC, /等他说确认再写/, "两阶段确认没了");
   assert.match(SRC, /绝不编/, "防幻觉约束没了");
   assert.match(SRC, /疼、晕、胸闷、夜间心悸永远压过任何训练计划/, "安全优先被删了");
-  assert.match(SOUL_SEED, /像微信里熟人聊天/, "自然口语人设没了");
-  assert.match(SOUL_SEED, /少问多给/, "拒绝问卷与缺信息不脑补规则没了");
+  assert.match(SOUL_SEED, /像微信熟人/, "自然口语人设没了");
+  assert.match(SOUL_SEED, /先接人，再看数/, "拒绝问卷与缺信息不脑补规则没了");
   assert.match(SRC, /绝不硬编通用模板/, "禁止硬编通用模板的规则没了");
   assert.match(SRC, /调 set_context 更新 user_profile/, "记忆落盘触发规则没了");
 });
