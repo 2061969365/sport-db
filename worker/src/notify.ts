@@ -281,6 +281,7 @@ export async function tgSetCommands(env: Env): Promise<boolean> {
   const commands = [
     { command: "today", description: "0 token 秒看今日计划、倒计时与本周跑量" },
     { command: "profile", description: "查看当前跑者档案与教练备忘" },
+    { command: "soul", description: "查看教练人格 (soul.md)" },
     { command: "status", description: "查看上下文水位与近7天用量" },
     { command: "new", description: "清空当前对话（保留长期档案）" },
     { command: "usage", description: "查看模型调用与 token 统计" },

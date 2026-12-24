@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { finalReplyText, clip } from "../src/notify.ts";
+import { SOUL_SEED } from "../src/profile.ts";
 
 const SRC = readFileSync(new URL("../src/sport-agent.ts", import.meta.url), "utf-8");
 
@@ -13,9 +14,9 @@ test("底线还在：预览确认、不编数字、安全优先、工具边界",
   assert.match(SRC, /等他说确认再写/, "两阶段确认没了");
   assert.match(SRC, /绝不编/, "防幻觉约束没了");
   assert.match(SRC, /疼、晕、胸闷、夜间心悸永远压过任何训练计划/, "安全优先被删了");
-  assert.match(SRC, /【像真人一样说话】/, "自然口语人设没了");
-  assert.match(SRC, /【自然追问，拒绝审讯问卷】/, "拒绝问卷与缺信息不脑补规则没了");
-  assert.match(SRC, /绝不硬编一份通用模板/, "禁止硬编通用模板的规则没了");
+  assert.match(SOUL_SEED, /像微信里熟人聊天/, "自然口语人设没了");
+  assert.match(SOUL_SEED, /少问多给/, "拒绝问卷与缺信息不脑补规则没了");
+  assert.match(SRC, /绝不硬编通用模板/, "禁止硬编通用模板的规则没了");
   assert.match(SRC, /调 set_context 更新 user_profile/, "记忆落盘触发规则没了");
 });
 
@@ -28,10 +29,10 @@ test("铁律：失败必须如实说，不许把失败讲成没有数据", () =>
   assert.match(SRC, /绝不编|不许编造|不编数据|查不到就说查不到/, "防幻觉约束被删了");
 });
 
-test("工具集：精简聚合后的 16 个核心工具都注册了（少一个说明改坏了）", () => {
+test("工具集：精简聚合后的 17 个核心工具都注册了（少一个说明改坏了）", () => {
   const names = [
     "analyze_training", "query_workouts", "workout_series",
-    "update_workout", "delete_workout", "append_workout", "confirm_action",
+    "update_workout", "delete_workout", "append_workout", "confirm_action", "update_soul",
     "log_wellness", "manage_plan", "manage_reminder", "manage_review",
     "refresh_data", "weather", "web_search", "fetch_url", "read_repo",
   ];

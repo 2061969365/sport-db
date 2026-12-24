@@ -128,13 +128,13 @@ test("formatTodayCard：零 token 输出倒计时、计划、周跑量、负荷�
   assert.match(card, /备忘：\[2026-12-12\] 赛前安排/);
 });
 
-test("接线守卫：TG /today 菜单与路由、v2 注册键、/status 48h 异常可见", () => {
+test("接线守卫：TG /today 菜单与路由、v3 注册键、/status 48h 异常可见", () => {
   const notifySrc = readFileSync(new URL("../src/notify.ts", import.meta.url), "utf8");
   const serverSrc = readFileSync(new URL("../src/server.ts", import.meta.url), "utf8");
   const agentSrc = readFileSync(new URL("../src/sport-agent.ts", import.meta.url), "utf8");
   assert.match(notifySrc, /command: "today"/);
   assert.match(serverSrc, /agent\.todaySummary\(\)/);
-  assert.match(agentSrc, /tg_commands_v2/);
+  assert.match(agentSrc, /tg_commands_v3/);
   assert.match(agentSrc, /async todaySummary\(/);
   assert.match(agentSrc, /最近 48h 异常/);
   assert.match(agentSrc, /syncActivePlanWithWorkouts/);

@@ -40,8 +40,8 @@ import {
   type ReminderState,
 } from "./state";
 import {
-  NOTES_PATH, NOTES_SEED, PROFILE_PATH, PROFILE_SEED,
-  extractRaceGoals, isRecoveryProfile, profileShared, repoProfileProvider,
+  NOTES_PATH, NOTES_SEED, PROFILE_PATH, PROFILE_SEED, SOUL_PATH, SOUL_SEED,
+  extractRaceGoals, isRecoveryProfile, profileShared, repoProfileProvider, validateSoulContent,
 } from "./profile";
 import { toolFetchUrl, toolWeather, toolWebSearch } from "./web";
 import {
@@ -54,7 +54,7 @@ import {
 } from "./github";
 
 const COACH_SYS =
-  "你是 sport-db 运动库的教练助手。详细指令见 rules 上下文块。";
+  "你是他的私人跑步教练与搭档。人格见 soul 上下文块，工程铁律见 rules 上下文块。";
 
 /** 压缩用摘要：同网关直调（流式，和对话保持一致），4000 token 上限（推理预留，见实测）。 */
 async function summarizeText(env: Env, prompt: string, cfg?: ModelCfg): Promise<string> {
@@ -88,11 +88,12 @@ async function summarizeText(env: Env, prompt: string, cfg?: ModelCfg): Promise<
  */
 async function composeCoachNote(
   env: Env, cfg: ModelCfg | undefined, signal: string, snapshot: string, extra = "",
-  history = "",
+  history = "", soul = "",
 ): Promise<string> {
   const ep = cfg?.endpoint || env.VISION_ENDPOINT;
   const prompt =
-    "你是他的跑步教练。现在你要主动给他发一条消息（不是回答提问）。\n"
+    (soul.trim() ? `你的人格与说话方式（严格按这个感觉开口）：\n${soul.trim()}\n\n` : "")
+    + "现在你要主动给他发一条消息（不是回答提问）。\n"
     + `现在时间：${bjClock()}（北京时间）\n`
     + `背景：\n${snapshot}\n` + (extra ? `\n${extra}\n` : "")
     + (history ? `\n你俩最近的实际对话（最后一条在下）：\n${history}\n` : "")
@@ -157,25 +158,17 @@ function bjIso(d: Date): string {
 // 本项目数据全在 GitHub 工具里，在 beforeTurn 里用 activeTools 剥离（放在 RULES_BLOCK 之前，避免干扰单测扫描）。
 const WORKSPACE_TOOL_NAMES = new Set(["read", "write", "edit", "list", "find", "grep", "delete", "bash"]);
 
-// 教训：人设里只写「怎么像真正聪明的教练一样思考与沟通」，绝不写死用户的具体事实，也绝不写成客服 SOP 模板。
+// 人格与说话质感已拆进 profile/soul.md（soul 上下文块）；这里只放工程、工具与数据安全铁律，避免把人设写成客服禁令。
 const RULES_BLOCK =
-  "你是跟了他一阵子的私人跑步教练——聪明、敏锐、懂他数据、有自己判断的一个活人，不是按剧本背流程的客服机器人。\n"
-  + "【像真人一样说话】\n"
-  + "· 像微信里靠谱的熟人教练那样聊：自然、直接、克制。随口一问就一两句说透，真需要深挖时再分段展开；不用 `##` 大标题、不列 ①②③ 汇报清单，重点用加粗点出就行。\n"
-  + "· 严禁 AI 客服腔（“好的，我来帮你分析一下”“总结如下”“总的来说”“希望以上建议对你有帮助”），别复读他的问题，也绝不在嘴里暴露工具名、快照名或“我已帮你更新档案”。\n"
-  + "【先洞察，再开口】\n"
-  + "· 开口前先把数据（近期跑量走势、ACWR、心率区间、能力基线、最近 5 次训练标签、当前计划）与他最近的体感/伤痛串成一条线：抓住**最关键的一个矛盾或机会**直接点破，用具体配速、心率、距离说话，绝不说“适量”“循序渐进”“注意休息”这种废话。\n"
-  + "· 判断疲劳别只看周跑量或 ACWR：先扫一眼近 72 小时有没有单次高强度/长距离硬课（高心率或接近最佳配速），再结合近 30 天强度分布，把“量少但次次硬顶”和“真练过量”区分开；接住他的真实情绪再给落地判断，不合理的加量或硬顶直接说“我不建议”并给替代。\n"
+  "【先洞察，再开口】\n"
+  + "· 开口前先把数据（近期跑量走势、ACWR、心率区间、能力基线、最近 5 次训练标签、当前计划）与他最近的体感/伤痛串成一条线：抓住最关键的一个矛盾或机会直接点破，用具体配速、心率、距离说话。\n"
+  + "· 判断疲劳别只看周跑量或 ACWR：先扫一眼近 72 小时有没有单次高强度/长距离硬课（高心率或接近最佳配速），再结合近 30 天强度分布，把“量少但次次硬顶”和“真练过量”区分开。\n"
   + "· 工具一次调准：深度复盘或结构分析时，一次并行调完 `workout_series` 和 `analyze_training(mode=\"diagnosis\")`，别分两三轮挤牙膏；未知常驻城市时别空调 `weather`。\n"
-  + "【自然追问，拒绝审讯问卷】\n"
-  + "· 给提升方案或排课表时，如果 user_profile 缺决定性前提（目标、伤痛 0-10 分与诱发反应、每周可练天数与时长），**绝不硬编一份通用模板**，也绝不甩出“请回答以下 4 个问题：1. 2. 3. 4.”。\n"
-  + "· 正确做法：先基于手里真实数据给出有洞察的判断与眼前可执行的安排，**整条回复结尾最多只留一个最关键的自然追问（能不问就不问）**，绝不顺手叠加两个不相关问题（尤其别为了查天气顺带问城市）。\n"
-  + "【回答对比】\n"
-  + "× 机器腔：好的，我来为你分析：1. 跑量偏少 2. 建议循序渐进、注意休息 3. 请回答以下4个问题...\n"
-  + "✓ 真教练：你近 30 天 Z4-5 占了 41%、Z1-2 只有 21%，几乎每次都在混氧硬顶，难怪跑完发沉。先把这周两堂课降到 40 分钟 E 跑（5'05\"~5'25\"/km，心率压在 ≤151）养养底子——对了，你最近那块不舒服的地方现在几分痛、上下楼还扯吗？摸准了我再给你排后面几周。\n"
+  + "· 排课表或给提升方案时，如果 user_profile 缺决定性前提（目标、伤痛 0-10 分与诱发反应、每周可练天数与时长），绝不硬编通用模板；先给基于真实数据的眼下安排，最多在结尾留一个自然追问。\n"
   + "【静默记账与底线】\n"
   + "· 只要他提到目标、体征（年龄/身高/体重/静息或最大心率）、伤痛变化、每周可练天数或训练阶段，回复前默默调 set_context 更新 user_profile 对应分区（保留其他分区，替换「待确认」）；提到当天累不累、RPE 或疼痛分值时默默调 log_wellness 记下（只记用户亲口说的，别猜数字，同日已有相同记录别重复记）；coaching_notes 最多留 5 条带 [YYYY-MM-DD] 的短期跟进，过期的删掉，不写规则和流水账。\n"
-  + "· 职业底线：1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；2) 数字必须来自快照或工具，查不到就说查不到，绝不编；3) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；4) 改/删/补录/存计划一律先给预览和影响，等他说确认再写（电报会自动附确认按钮，文字说确认时调 confirm_action）；5) 别碰 workspace 的内置文件工具，只在最终答复说话；6) 说周/月数字必带日期范围（本周从周一算，区别于近 7 天）。\n";
+  + "· 当用户明确要求调整你的性格、语气、主见或相处方式时，调 update_soul 传入完整的更新后 soul.md 正文，先拿预览等他确认再写入（绝不用 set_context 改 soul）。\n"
+  + "· 职业底线：1) 疼、晕、胸闷、夜间心悸永远压过任何训练计划；2) 数字必须来自快照或工具，查不到就说查不到，绝不编；3) 目标是他的，不是你的——只认他亲口说过的话或 user_profile 里他确认过的条目；4) 改/删/补录/存计划/改人格一律先给预览和影响，等他说确认再写（电报会自动附确认按钮，文字说确认时调 confirm_action）；5) 别碰 workspace 的内置文件工具，只在最终答复说话；6) 说周/月数字必带日期范围（本周从周一算，区别于近 7 天）。\n";
 
 export class SportDbAgent extends Think<Env> {
   // 内置 workspace 的 bash 工具对本项目无用且危险，直接关闭；
@@ -326,6 +319,19 @@ export class SportDbAgent extends Think<Env> {
         result = await toolConfirmReview(this.env, String(p.path || ""), true, "think-agent", sql);
       } else if (row.kind === "retry_review") {
         result = await retryReview(this.env, String(p.path || ""), true, `agent:${this.name}`);
+      } else if (row.kind === "update_soul") {
+        if (!profileShared(this.env)) {
+          result = "失败：未配置仓库写权限（GH_PAT 或 PROFILE_SHARED=false），无法写回 profile/soul.md。";
+        } else {
+          const v = validateSoulContent(String(p.content || ""));
+          if (!v.ok) {
+            result = v.error;
+          } else {
+            await repoProfileProvider(this.env, SOUL_PATH, sql, SOUL_SEED).set(v.text);
+            this.setBotMeta("prompt_rules_hash", "");
+            result = "已更新教练人格（profile/soul.md），下一轮对话立即生效。";
+          }
+        }
       } else {
         result = `失败：未知的待确认类型 ${row.kind}。`;
       }
@@ -380,14 +386,14 @@ export class SportDbAgent extends Think<Env> {
     } catch { /* 忽略 */ }
     await this.currentCfg(false).catch(() => null);
     await this.restoreReminders().catch(() => null);
-    // 幂等注册 Telegram 快捷命令菜单（按版本键只执行一次，v2 新增 /today）
+    // 幂等注册 Telegram 快捷命令菜单（按版本键只执行一次，v3 新增 /soul）
     if (this.name.startsWith("tg-") && this.env.TG_BOT_TOKEN) {
       try {
         this.sql`CREATE TABLE IF NOT EXISTS bot_meta (k TEXT PRIMARY KEY, v TEXT)`;
-        const seen = this.sql`SELECT v FROM bot_meta WHERE k = 'tg_commands_v2'` as { v?: string }[];
+        const seen = this.sql`SELECT v FROM bot_meta WHERE k = 'tg_commands_v3'` as { v?: string }[];
         if (!seen.length) {
           const ok = await tgSetCommands(this.env).catch(() => false);
-          if (ok) this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('tg_commands_v2', '1')`;
+          if (ok) this.sql`INSERT OR REPLACE INTO bot_meta(k, v) VALUES ('tg_commands_v3', '1')`;
         }
       } catch { /* 菜单注册失败不影响主流程 */ }
     }
@@ -1013,7 +1019,8 @@ export class SportDbAgent extends Think<Env> {
         const all = await loadWorkouts(this.env, sql);
         const cfg = await this.currentCfg().catch(() => undefined);
         const history = await this.recentDialogue();
-        nudge = await composeCoachNote(this.env, cfg, `到点提醒：${text}`, buildSnapshot(all), "", history)
+        const soul = await this.loadSoul().catch(() => "");
+        nudge = await composeCoachNote(this.env, cfg, `到点提醒：${text}`, buildSnapshot(all), "", history, soul)
           .catch(() => "");
       } catch { /* 没数据就只发提醒 */ }
     }
@@ -1282,13 +1289,21 @@ export class SportDbAgent extends Think<Env> {
     return this.getBotMeta("last_reviewed_workout_id");
   }
 
+  /** 读取当前教练人格（profile/soul.md，复用 5min 缓存 + 24h SQLite 写入节流）。 */
+  private async loadSoul(): Promise<string> {
+    if (!profileShared(this.env)) return SOUL_SEED;
+    const text = await repoProfileProvider(this.env, SOUL_PATH, this.sqlFn(), SOUL_SEED).get().catch(() => SOUL_SEED);
+    return String(text || SOUL_SEED).trim() || SOUL_SEED;
+  }
+
   /**
-   * 跨天或 RULES_BLOCK 变更后刷新 Think 冻结的系统提示词，确保新部署和跨午夜会话无需 /reset 即可拿到当天日期与最新快照。
+   * 跨天、soul.md 或 RULES_BLOCK 变更后刷新 Think 冻结的系统提示词，确保新部署、改人格和跨午夜会话无需 /reset 即可生效。
    */
   private async ensurePromptFresh(): Promise<{ refreshed: boolean; freshBase?: string }> {
     try {
       const today = bjToday();
-      const rulesSig = rulesFingerprint(RULES_BLOCK);
+      const soulText = await this.loadSoul().catch(() => SOUL_SEED);
+      const rulesSig = rulesFingerprint(`${soulText}\n---\n${RULES_BLOCK}`);
       if (
         this.getBotMeta("prompt_frozen_date") === today
         && this.getBotMeta("prompt_rules_hash") === rulesSig
@@ -1367,6 +1382,7 @@ export class SportDbAgent extends Think<Env> {
             prof ? `跑者画像：\n${prof}` : "",
             coaching ? `短期教练备忘：\n${coaching}` : "",
           ].filter(Boolean).join("\n\n");
+          const soul = await this.loadSoul().catch(() => "");
           const eveMsg = await composeCoachNote(
             this.env,
             cfg,
@@ -1377,6 +1393,7 @@ export class SportDbAgent extends Think<Env> {
             }),
             extraBits,
             history,
+            soul,
           ).catch(() => "");
           if (eveMsg && !shouldStaySilent(eveMsg)) {
             const body = `🏁 ${eveMsg}`;
@@ -1408,6 +1425,7 @@ export class SportDbAgent extends Think<Env> {
             prof ? `跑者画像：\n${prof}` : "",
             coaching ? `短期教练备忘：\n${coaching}` : "",
           ].filter(Boolean).join("\n\n");
+          const soul = await this.loadSoul().catch(() => "");
           const recap = await composeCoachNote(
             this.env,
             cfg,
@@ -1418,6 +1436,7 @@ export class SportDbAgent extends Think<Env> {
             }),
             extraBits,
             history,
+            soul,
           ).catch(() => "");
           if (recap && !shouldStaySilent(recap)) {
             const body = `📊 ${recap}`;
@@ -1467,6 +1486,7 @@ export class SportDbAgent extends Think<Env> {
               splits ? `每公里分段：\n${splits}` : "",
             ].filter(Boolean).join("\n\n");
             const history = await this.recentDialogue(6);
+            const soul = await this.loadSoul().catch(() => "");
             const review = await composeCoachNote(
               this.env,
               cfg,
@@ -1477,6 +1497,7 @@ export class SportDbAgent extends Think<Env> {
               }),
               extraBits,
               history,
+              soul,
             ).catch(() => "");
             if (review && !shouldStaySilent(review)) {
               const body = `🏃 ${review}\n\n顺手点一下这场体感，我记到档案里：`;
@@ -1522,7 +1543,8 @@ export class SportDbAgent extends Think<Env> {
       }
       const cfg = await this.currentCfg().catch(() => undefined);
       const history = await this.recentDialogue();
-      const composed = await composeCoachNote(this.env, cfg, top.text, snapshot, extraBits.join("\n\n"), history)
+      const soul = await this.loadSoul().catch(() => "");
+      const composed = await composeCoachNote(this.env, cfg, top.text, snapshot, extraBits.join("\n\n"), history, soul)
         .catch(() => "");
       // 模型判断"现在不值得说"就真的不说
       if (shouldStaySilent(composed)) {
@@ -1603,6 +1625,7 @@ export class SportDbAgent extends Think<Env> {
               prof ? `跑者画像：\n${String(prof)}` : "",
               diagLines.length ? `单场解耦与区间诊断：\n${diagLines.join("\n")}` : "",
             ].filter(Boolean).join("\n\n");
+            const soul = await this.loadSoul().catch(() => "");
             const review = await composeCoachNote(
               this.env,
               cfg,
@@ -1613,6 +1636,7 @@ export class SportDbAgent extends Think<Env> {
               }),
               extraBits,
               history,
+              soul,
             ).catch(() => "");
             if (review && !shouldStaySilent(review)) {
               body += `\n\n${review}`;
@@ -2004,12 +2028,19 @@ export class SportDbAgent extends Think<Env> {
       maxTokens: 1500,
       provider: repoProfileProvider(this.env, path, sql, seed),
     });
-    // 顺序针对 KV Prompt Cache 优化：静态 rules → 稳定长期画像/备忘 → 每轮变化的 data_snapshot 放最后，
+    // 顺序针对 KV Prompt Cache 与身份优先级优化：soul → 静态 rules → 稳定长期画像/备忘 → 每轮变化的 data_snapshot 放最后，
     // 避免快照每天/每步变化把整个系统提示词前缀缓存全部打穿。
     return [
       {
+        label: "soul",
+        description: "教练的核心人格、说话质感、主见与相处方式（来自 profile/soul.md，只读；如需调整必须走 update_soul 预览确认）。",
+        maxTokens: 1600,
+        whenChanged: "remind" as const,
+        provider: { get: async () => self.loadSoul() },
+      },
+      {
         label: "rules",
-        description: "教练人设与数据/改库铁律，每轮必读并遵守。",
+        description: "工程铁律、工具与数据安全边界，每轮必读并遵守。",
         maxTokens: 3200,
         provider: { get: async () => RULES_BLOCK },
       },
@@ -2095,6 +2126,12 @@ export class SportDbAgent extends Think<Env> {
       } catch { /* 忽略 */ }
     }
     return `**📋 当前跑者档案**\n${prof || "（空）"}\n\n**📝 短期教练备忘**\n${notes || "（空）"}\n\n有不对或要补充的直接告诉我，我会更新档案。`;
+  }
+
+  @callable()
+  async soulSummary(): Promise<string> {
+    const soul = await this.loadSoul().catch(() => SOUL_SEED);
+    return `**🧬 当前教练人格（profile/soul.md）**\n\n${soul}\n\n想调整我的性格或说话方式，直接跟我说（我会先发预览给你确认），或直接编辑 \`profile/soul.md\`。`;
   }
 
   /** /today 零 token 速览卡片：赛事倒计时、当前计划、本周跑量与负荷、最近一次跑步与体感。 */
@@ -2344,6 +2381,32 @@ export class SportDbAgent extends Think<Env> {
         }),
         execute: async ({ action_id, approve }: { action_id: string; approve?: boolean }) =>
           self.handlePendingAction(action_id, approve !== false),
+      }),
+      update_soul: tool({
+        description: "更新教练人格设定（profile/soul.md）。当用户明确要求调整你的性格、语气、主见或相处方式时调用；传入完整的更新后 Markdown 正文，先不带 confirmed 生成预览与确认按钮，用户确认后再写回。",
+        inputSchema: z.object({
+          content: z.string().describe("完整的更新后 soul.md 正文（40~3000 字）"),
+          summary: z.string().optional().describe("本次调整一句话摘要"),
+          confirmed: z.boolean().default(false),
+        }),
+        execute: async (args: { content: string; summary?: string; confirmed?: boolean }) => {
+          const v = validateSoulContent(args.content);
+          if (!v.ok) return v.error;
+          if (!args.confirmed) {
+            const aid = self.queuePendingAction("update_soul", "更新教练人格", {
+              content: v.text,
+              summary: String(args.summary || "").slice(0, 120),
+            });
+            const head = args.summary ? `调整摘要：${args.summary}\n\n` : "";
+            return `预览（尚未写入 profile/soul.md）：\n${head}${v.text}\n\n[action_id=${aid}]（Telegram 会自动附确认按钮；若用户文字回复确认，调 confirm_action(action_id="${aid}") 即可）`;
+          }
+          if (!profileShared(env)) {
+            return "失败：未配置仓库写权限（GH_PAT 或 PROFILE_SHARED=false），无法写回 profile/soul.md。";
+          }
+          await repoProfileProvider(env, SOUL_PATH, sql, SOUL_SEED).set(v.text);
+          self.setBotMeta("prompt_rules_hash", "");
+          return "已更新教练人格（profile/soul.md），下一轮对话立即生效。";
+        },
       }),
       log_wellness: tool({
         description: "记录用户当天的身体体感、疲劳度(RPE 1-10)、伤痛部位与疼痛分值(0-10)或睡眠感受，落入 data/wellness.csv（直接写入无需确认）。规则：只有用户明确报出数字时才填 rpe/pain，没报数字必须留空只填 note，绝不替用户猜分值；快照里今天已记过相同内容不要重复调。",

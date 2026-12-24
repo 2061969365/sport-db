@@ -104,7 +104,7 @@ test("源码回归守卫：上下文块启用 whenChanged=remind，且 onStart/b
   const ctxBlock = src.slice(ctxStart, src.indexOf("@callable()", ctxStart));
 
   const remindMatches = ctxBlock.match(/whenChanged:\s*"remind"/g) || [];
-  assert.equal(remindMatches.length, 5, "user_profile(x2), coaching_notes(x2), data_snapshot 均应配置 whenChanged: 'remind'");
+  assert.equal(remindMatches.length, 6, "soul, user_profile(x2), coaching_notes(x2), data_snapshot 均应配置 whenChanged: 'remind'");
 
   const onStartBlock = src.slice(src.indexOf("async onStart()"), src.indexOf("async visionRetry()"));
   assert.match(onStartBlock, /ensurePromptFresh/);

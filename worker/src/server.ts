@@ -222,7 +222,7 @@ export default {
           + "发图记账：运动截图直接发（文件方式最清晰），自动识别入库\n"
           + "改数：跟我说哪条改成多少，我先出预览，你说确认才写\n"
           + "补录：如“昨天跑了5km帮我记上”；删除同理，先预览后执行\n"
-          + "指令：/today 今日速览 · /profile 记忆档案 · /status 水位与异常 · /new 另起话题 · /model 换模型 · /usage 用量 · /backup 备份");
+          + "指令：/today 今日速览 · /profile 记忆档案 · /soul 教练人格 · /status 水位与异常 · /new 另起话题 · /model 换模型 · /usage 用量 · /backup 备份");
         return new Response("ok");
       }
       if (/^\/today(@\w+)?(\s|$)/.test(text) || text === "今天" || text === "今日" || text === "今日速览") {
@@ -241,6 +241,16 @@ export default {
           for (const piece of splitForTg(out)) await tgSend(env, chatId, piece);
         } catch (e) {
           await tgSend(env, chatId, `档案读取失败（${(e as Error).message}）。`);
+        }
+        return new Response("ok");
+      }
+      if (/^\/soul(@\w+)?(\s|$)/.test(text) || text === "人格" || text === "灵魂") {
+        try {
+          const agent = (await getAgentByName(env.SportDbAgent, `tg-${chatId}`)) as unknown as SportDbAgent;
+          const out = await agent.soulSummary();
+          for (const piece of splitForTg(out)) await tgSend(env, chatId, piece);
+        } catch (e) {
+          await tgSend(env, chatId, `人格读取失败（${(e as Error).message}）。`);
         }
         return new Response("ok");
       }
