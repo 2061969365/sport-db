@@ -1,3 +1,3 @@
 date,tag,key,time_utc,time_beijing,uid_hash,sid_hash,update_utc,value_json
-2027-01-01,daily_report,calories,1798776000,2027-01-01 12:00:00 +08:00,,610037c4,,"{""calories"":2}"
-2027-01-01,daily_report,steps,1798776000,2027-01-01 12:00:00 +08:00,,610037c4,,"{""steps"":60,""distance"":35,""calories"":2.4}"
+2027-01-01,daily_report,calories,1798776000,2027-01-01 12:00:00 +08:00,,610037c4,,"{""calories"":8}"
+2027-01-01,daily_report,steps,1798776000,2027-01-01 12:00:00 +08:00,,610037c4,,"{""steps"":209,""distance"":122,""calories"":8.4}"
